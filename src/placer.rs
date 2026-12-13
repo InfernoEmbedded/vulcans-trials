@@ -5150,8 +5150,7 @@ mod tests {
             schematic_positions: HashMap::new(),
             outline_polygon: None,
             pin_swap_history: Vec::new(),
-            bundles: Vec::new(), texts: Vec::new(),
-        }
+            bundles: Vec::new(), texts: Vec::new(), rf: Default::default(), }
     }
 
     #[test]
@@ -5375,8 +5374,7 @@ mod tests {
             schematic_positions,
             outline_polygon: None,
             pin_swap_history: Vec::new(),
-            bundles: Vec::new(), texts: Vec::new(),
-        };
+            bundles: Vec::new(), texts: Vec::new(), rf: Default::default(), };
 
         let ties = build_passive_ties(&board);
         assert_eq!(ties.len(), 2, "Both C1 and C2 must be tied as decoupling capacitors");
@@ -5470,8 +5468,7 @@ mod tests {
             schematic_positions: HashMap::new(),
             outline_polygon: None,
             pin_swap_history: Vec::new(),
-            bundles: Vec::new(), texts: Vec::new(),
-        };
+            bundles: Vec::new(), texts: Vec::new(), rf: Default::default(), };
 
         let ties = build_passive_ties(&board);
         assert_eq!(ties.len(), 2);
@@ -5545,8 +5542,7 @@ mod tests {
             schematic_positions: HashMap::new(),
             outline_polygon: None,
             pin_swap_history: Vec::new(),
-            bundles: Vec::new(), texts: Vec::new(),
-        };
+            bundles: Vec::new(), texts: Vec::new(), rf: Default::default(), };
 
         let cfg = PlacementConfig::default();
         let ties = build_passive_ties(&board);
@@ -6170,8 +6166,7 @@ mod tests {
             schematic_positions: HashMap::new(),
             outline_polygon: Some(outline),
             pin_swap_history: Vec::new(),
-            bundles: Vec::new(), texts: Vec::new(),
-        };
+            bundles: Vec::new(), texts: Vec::new(), rf: Default::default(), };
 
         let cfg = PlacementConfig {
             grid_step_mm: 0.25,

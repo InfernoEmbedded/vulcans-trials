@@ -1,0 +1,14 @@
+# Optional RF overrides for Vulcan's Trials.
+# Parsing RF_<freq> net-class names alone is enough to run; this file is optional.
+
+[netclass."RF_445M"]
+impedance = 50
+line = "cpwg"
+harmonic = 3
+max_vias = 2
+
+[netclass."RF_145M"]
+impedance = 50
+line = "cpwg"
+harmonic = 3
+max_vias = 2
