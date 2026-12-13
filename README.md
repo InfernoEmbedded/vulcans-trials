@@ -29,6 +29,7 @@ Published by **InfernoEmbedded** — Licensed under **GNU GPLv3 (`GPL-3.0-only`)
    - Enforces bidirectional per-netclass clearance ($\max(\text{clearance}_A, \text{clearance}_B)$), project netclass track widths (Power, Differential Pairs, High-Speed Buses, Default), keepout zones, and fine-pitch SMD pad-to-via exclusions.
    - Generates deterministic staggered pin-escape stubs ($\Delta \ge 0.75\text{ mm}$) for fine-pitch QFN, BGA, and USB-C packages, plus automated ground-plane via stitching.
    - Supports dynamic component nudging (`NudgeEngine`) and multi-pass PathFinder negotiated-congestion rip-up and reroute.
+   - Routes `RF_*` nets first using frequency-bearing `RF_<freq>` KiCad net classes, stackup-derived controlled-impedance geometry, locked RF copper, return vias, and automatic ground-via fences.
 
 3. **Real-Time Interactive GUI (`src/gui.rs`):**
    - Live 2D PCB viewport with pan/zoom, layer toggles (`F.Cu`, `B.Cu`, Courtyards, Ratsnest, Vias, Keepouts, Reference Designators), and live trial progress.
@@ -78,6 +79,33 @@ Symlink `kicad_plugin` into your KiCad scripting plugins directory:
 ```bash
 ln -s "$(pwd)/kicad_plugin" ~/.local/share/kicad/10.0/scripting/plugins/vulcans_trials
 ```
+
+---
+
+## RF Net Classes
+
+Name RF nets with the `RF_` prefix, such as `RF_in`, `RF_att`, or `RF_out`, and assign each one to a frequency-bearing KiCad net class. RF notation uses the unit letter as the decimal point:
+
+- `RF_145M` = 145 MHz
+- `RF_445M` = 445 MHz
+- `RF_2G4` = 2.4 GHz
+- `RF_10G` = 10 GHz
+
+An `RF_*` net without an `RF_<freq>` class is rejected; Vulcan's Trials never guesses a fallback frequency. Track width and CPWG gap are synthesized per layer from the `.kicad_pcb` stackup and remain constant along each RF net. The design frequency is the class frequency multiplied by the configured harmonic, and the effective wavelength controls via-fence pitch.
+
+An optional `vulcans_rf.toml` beside the PCB can override each RF class:
+
+```toml
+[netclass."RF_445M"]
+impedance = 50
+line = "cpwg"       # cpwg, microstrip, or stripline
+harmonic = 3
+max_vias = 2
+```
+
+RF routing enforces reference-plane continuity, non-RF clearance, adjacent-layer exclusion, mitred or curved bends, signal-via limits, nearby ground return vias, solid RF-component ground connections, and two-sided ground-via fences. If a rule cannot be met, the router reports the net and reason instead of weakening the rule.
+
+The self-contained, placed, unrouted four-layer example in [`examples/rf_test_board/`](./examples/rf_test_board/) includes 445 MHz and 145 MHz paths, relay selection, a pi attenuator, a shielded low-pass filter, relay drivers, and project-local shield-can footprint and 3D models.
 
 ---
 
