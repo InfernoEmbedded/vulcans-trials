@@ -88,10 +88,11 @@ Name RF nets with the `RF_` prefix, such as `RF_in`, `RF_att`, or `RF_out`, and 
 
 - `RF_145M` = 145 MHz
 - `RF_445M` = 445 MHz
+- `RF_145_435M` = multi-band 145/435 MHz, with 435 MHz used as `f_max`
 - `RF_2G4` = 2.4 GHz
 - `RF_10G` = 10 GHz
 
-An `RF_*` net without an `RF_<freq>` class is rejected; Vulcan's Trials never guesses a fallback frequency. Track width and CPWG gap are synthesized per layer from the `.kicad_pcb` stackup and remain constant along each RF net. The design frequency is the class frequency multiplied by the configured harmonic, and the effective wavelength controls via-fence pitch.
+For multi-band names, underscores separate frequencies that share the trailing unit and the highest frequency becomes `f_max`. An `RF_*` net without an `RF_<freq>` class is rejected; Vulcan's Trials never guesses a fallback frequency. Track width and CPWG gap are synthesized per layer from the `.kicad_pcb` stackup and remain constant along each RF net. The design frequency is `f_max` multiplied by the configured harmonic, and the effective wavelength controls via-fence pitch.
 
 An optional `vulcans_rf.toml` beside the PCB can override each RF class:
 

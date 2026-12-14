@@ -251,9 +251,10 @@ pub fn is_rf_class_name(class_name: &str) -> bool {
 
 /// Parses RF frequency notation from a net-class name into Hz.
 ///
-/// Accepts `RF_145M` → 145 MHz, `RF_435M` → 435 MHz, `RF_2G4` → 2.4 GHz, `RF_10G` → 10 GHz,
-/// and optional underscores (`RF_2_4G`). The unit letter (`K`/`M`/`G`) is the decimal point when
-/// digits follow it.
+/// Accepts `RF_145M` → 145 MHz, `RF_145_435M` → 435 MHz maximum, `RF_2G4` → 2.4 GHz,
+/// and `RF_10G` → 10 GHz. Underscores separate frequencies in a multi-band class; the highest
+/// value is `f_max`. The unit letter (`K`/`M`/`G`) is the decimal point when digits follow it.
+/// `RF_2_4G` remains accepted as a compatibility spelling of `RF_2G4`.
 pub fn parse_rf_frequency_hz(class_name: &str) -> Option<f64> {
     let name = class_name.trim();
     let rest = if name.len() >= 3 && name[..3].eq_ignore_ascii_case("RF_") {
@@ -286,16 +287,26 @@ pub fn parse_rf_frequency_hz(class_name: &str) -> Option<f64> {
     if !after.chars().all(|c| c.is_ascii_digit()) {
         return None;
     }
-    // Prefer unit-as-decimal (`RF_2G4`); also accept underscore-as-decimal before the unit (`RF_2_4G`).
+    // Prefer unit-as-decimal (`RF_2G4`). Underscores otherwise separate multi-band frequencies,
+    // with the single-digit `RF_2_4G` compatibility form treated as decimal 2.4 GHz.
     let mantissa = if !after.is_empty() && unit_is_decimal {
         let before = before_raw.replace('_', "");
         format!("{}.{}", before, after).parse::<f64>().ok()?
     } else if before_raw.contains('_') {
-        let parts: Vec<&str> = before_raw.split('_').filter(|p| !p.is_empty()).collect();
-        if parts.len() == 2 && parts.iter().all(|p| p.chars().all(|c| c.is_ascii_digit())) {
+        let parts: Vec<&str> = before_raw.split('_').collect();
+        if parts
+            .iter()
+            .any(|p| p.is_empty() || !p.chars().all(|c| c.is_ascii_digit()))
+        {
+            return None;
+        }
+        if parts.len() == 2 && parts[0].len() == 1 && parts[1].len() == 1 {
             format!("{}.{}", parts[0], parts[1]).parse::<f64>().ok()?
         } else {
-            before_raw.replace('_', "").parse::<f64>().ok()?
+            parts
+                .iter()
+                .filter_map(|part| part.parse::<f64>().ok())
+                .max_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))?
         }
     } else {
         before_raw.parse::<f64>().ok()?
@@ -1130,9 +1141,14 @@ mod tests {
     fn test_parse_rf_frequency_notation() {
         assert!((parse_rf_frequency_hz("RF_145M").unwrap() - 145e6).abs() < 1.0);
         assert!((parse_rf_frequency_hz("RF_435M").unwrap() - 435e6).abs() < 1.0);
+        assert!((parse_rf_frequency_hz("RF_145_435M").unwrap() - 435e6).abs() < 1.0);
+        assert!((parse_rf_frequency_hz("rf_145_435m").unwrap() - 435e6).abs() < 1.0);
+        assert!((parse_rf_frequency_hz("RF_50_145_435M").unwrap() - 435e6).abs() < 1.0);
         assert!((parse_rf_frequency_hz("RF_2G4").unwrap() - 2.4e9).abs() < 1.0);
         assert!((parse_rf_frequency_hz("RF_10G").unwrap() - 10e9).abs() < 1.0);
         assert!((parse_rf_frequency_hz("RF_2_4G").unwrap() - 2.4e9).abs() < 1.0);
+        assert!(parse_rf_frequency_hz("RF_145__435M").is_none());
+        assert!(parse_rf_frequency_hz("RF__145M").is_none());
         assert!(parse_rf_frequency_hz("RF_in").is_none());
         assert!(parse_rf_frequency_hz("Default").is_none());
         assert!(parse_rf_frequency_hz("Power").is_none());
