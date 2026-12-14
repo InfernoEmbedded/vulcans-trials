@@ -1,0 +1,3 @@
+(fp_libraries
+  (lib (name "rf_test_board")(type "KiCad")(uri "${KIPRJMOD}/rf_test_board.pretty")(options "")(descr "RF test board local footprints"))
+)

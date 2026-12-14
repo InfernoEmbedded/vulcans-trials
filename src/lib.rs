@@ -23,6 +23,8 @@
 //!   memory logger and 20 ms background out-of-memory (OOM) watchdog thread.
 //! - [`placer`]: Courtyard overlap legalizer and multi-core + GPU Parallel Tempering Simulated Annealing
 //!   (PT-SA) auto-placer with schematic cluster and decoupling capacitor affinity.
+//! - [`rf`]: RF net-class frequency parsing (`RF_<freq>`), controlled-impedance CPWG/microstrip/stripline
+//!   geometry, RF clearance and via-fence rules, and optional `vulcans_rf.toml` overrides.
 //! - [`router`]: Multi-layer 3D A* and PathFinder negotiated-congestion autorouter, continuous 45-degree
 //!   track shove/nudge engine, BGA dog-bone/VIPPO escape solver, fine-pitch staggered escape stub
 //!   generator, TopoR-style any-angle rubber-band relaxation, differential pair phase matching,
@@ -40,6 +42,7 @@ pub mod ipc;
 pub mod mcp;
 pub mod memlog;
 pub mod placer;
+pub mod rf;
 pub mod router;
 pub mod swap;
 pub mod vulkan;

@@ -1197,6 +1197,8 @@ impl AutoRouter {
         }
 
         connections.sort_by(|a, b| {
+            let a_rf = crate::rf::is_rf_net_name(&a.net_name);
+            let b_rf = crate::rf::is_rf_net_name(&b.net_name);
             let a_diff = a.netclass.name == "USB_Diff"
                 || a.net_name.ends_with("DP")
                 || a.net_name.ends_with("DM")
@@ -1218,8 +1220,9 @@ impl AutoRouter {
             let b_intra = b.start_fp == b.end_fp;
             let d_a = (a.start.0 - a.end.0).hypot(a.start.1 - a.end.1);
             let d_b = (b.start.0 - b.end.0).hypot(b.start.1 - b.end.1);
-            b_diff
-                .cmp(&a_diff)
+            b_rf
+                .cmp(&a_rf)
+                .then_with(|| b_diff.cmp(&a_diff))
                 .then_with(|| a_intra.cmp(&b_intra))
                 .then_with(|| b_is_ic.cmp(&a_is_ic))
                 .then_with(|| {
@@ -1372,6 +1375,9 @@ impl AutoRouter {
     /// # Returns
     /// Priority score in `1..=10`.
     fn netclass_priority(name: &str) -> usize {
+        if crate::rf::is_rf_class_name(name) || name.starts_with("RF_") {
+            return 11;
+        }
         match name {
             "Switching" | "Power_SW" => 10,
             "Power_15V" | "P1P2_Bus" | "Power" => 9,
@@ -1678,7 +1684,9 @@ impl AutoRouter {
                 conn.netclass.diff_pair_gap = conn.netclass.diff_pair_gap.min(0.15);
             }
             if is_passive_terminal {
-                if !is_power_net && !conn.netclass.name.starts_with("Power") && conn.netclass.name != "P1P2_Bus" {
+                if !is_power_net && !conn.netclass.name.starts_with("Power") && conn.netclass.name != "P1P2_Bus"
+                    && !crate::rf::is_rf_net_name(&conn.net_name)
+                {
                     conn.netclass.track_width = conn.netclass.track_width.min(0.15);
                     conn.netclass.via_dia = conn.netclass.via_dia.min(0.60);
                     let min_annular = board.design_rules().min_via_annular_width;
@@ -1688,6 +1696,17 @@ impl AutoRouter {
                         conn.netclass.via_dia = conn.netclass.via_dia.max(conn.netclass.via_drill + 2.0 * min_annular);
                     }
                 }
+            }
+            // Apply synthesized RF track width / clearance for this connection's start layer.
+            if let Some(info) = board.rf.nets.get(&conn.net_id) {
+                let layer = conn.start.2;
+                conn.netclass.track_width = info.track_width(layer);
+                conn.netclass.min_track_width = info.track_width(layer);
+                if let Some(ref stack) = board.rf.stackup {
+                    let (h, _) = stack.height_to_ref_plane(layer, grid.num_layers);
+                    conn.netclass.clearance = info.foreign_clearance(layer, h);
+                }
+                conn.netclass.require_return_path = true;
             }
         }
 
@@ -3625,6 +3644,10 @@ impl AutoRouter {
                                 if is_diff && !is_choked {
                                     continue;
                                 }
+                                // Never rip up RF nets once routed — RF rules must not be compromised.
+                                if board.rf.nets.contains_key(&connections[rip_idx].net_id) {
+                                    continue;
+                                }
 
                                 // Always allow ripping up tracks that directly choke a pin endpoint;
                                 // for mid-span proximity, respect priority on pass 0
@@ -3675,6 +3698,36 @@ impl AutoRouter {
         crate::memlog::checkpoint_board("route_all::before_reconstruct_tracks_and_vias", board);
         self.reconstruct_tracks_and_vias(board, grid, &connections, &routed_paths, &escape_stubs);
         crate::memlog::checkpoint_board("route_all::after_reconstruct_tracks_and_vias", board);
+
+        // Lock RF copper so subsequent gloss / rip-up / organic passes cannot compromise RF rules.
+        if !board.rf.nets.is_empty() {
+            for trk in &mut board.tracks {
+                if board.rf.nets.contains_key(&trk.net_id) {
+                    trk.is_locked = true;
+                }
+            }
+            for arc in &mut board.arcs {
+                if board.rf.nets.contains_key(&arc.net_id) {
+                    arc.is_locked = true;
+                }
+            }
+            for v in &mut board.vias {
+                if board.rf.nets.contains_key(&v.net_id) {
+                    v.is_locked = true;
+                }
+            }
+            // Force constant RF track widths from synthesized geometry.
+            for trk in &mut board.tracks {
+                if let Some(info) = board.rf.nets.get(&trk.net_id) {
+                    trk.width = info.track_width(trk.layer);
+                }
+            }
+            for arc in &mut board.arcs {
+                if let Some(info) = board.rf.nets.get(&arc.net_id) {
+                    arc.width = info.track_width(arc.layer);
+                }
+            }
+        }
 
         let reduce_vias_guarded = |board: &mut Board, grid: &mut RoutingGrid, config: &RoutingConfig| {
             let pre_connected: Vec<bool> = (0..total_conns)
@@ -4048,6 +4101,19 @@ impl AutoRouter {
         self.add_plane_stitching_vias(board, grid);
         crate::memlog::checkpoint_board("route_all::before_add_return_path_ground_vias", board);
         self.add_return_path_ground_vias(board, grid);
+        crate::memlog::checkpoint_board("route_all::before_rf_return_and_fences", board);
+        let rf_return = crate::rf::add_rf_return_vias(board);
+        let rf_fence = crate::rf::add_rf_via_fences(board, grid);
+        if let Some(ref st) = live {
+            if let Ok(mut g) = st.lock() {
+                if rf_return + rf_fence > 0 {
+                    g.push_log(format!(
+                        "[RF] Added {} return vias and {} fence/stitch vias",
+                        rf_return, rf_fence
+                    ));
+                }
+            }
+        }
         crate::memlog::checkpoint_board("route_all::before_post_plane_gloss", board);
         gloss_tracks_standard(board, grid);
         for follower_idx in 0..total_conns {
@@ -4093,11 +4159,16 @@ impl AutoRouter {
 
         for trk in &mut board.tracks {
             let key = (trk.net_id, [trk.start.0.to_bits(), trk.start.1.to_bits(), trk.end.0.to_bits(), trk.end.1.to_bits()]);
-            trk.is_locked = orig_locked_tracks.contains(&key);
+            trk.is_locked = orig_locked_tracks.contains(&key) || board.rf.nets.contains_key(&trk.net_id);
         }
         for v in &mut board.vias {
             let key = (v.net_id, [v.position.0.to_bits(), v.position.1.to_bits()]);
-            v.is_locked = orig_locked_vias.contains(&key);
+            v.is_locked = orig_locked_vias.contains(&key) || board.rf.nets.contains_key(&v.net_id);
+        }
+        for arc in &mut board.arcs {
+            if board.rf.nets.contains_key(&arc.net_id) {
+                arc.is_locked = true;
+            }
         }
 
         // Comprehensive Pre-Export Neck-Down, Micro-Nudge & DRC Verification
@@ -4214,6 +4285,14 @@ impl AutoRouter {
                     if let Ok(mut g) = st.lock() {
                         g.push_log(format!("[Unrouted] {}", diag));
                     }
+                }
+            }
+        }
+        for rf_err in crate::rf::validate_rf_routes(board) {
+            eprintln!("  [RF] {}", rf_err);
+            if let Some(ref st) = live {
+                if let Ok(mut g) = st.lock() {
+                    g.push_log(format!("[RF] {}", rf_err));
                 }
             }
         }
@@ -10215,8 +10294,7 @@ mod tests {
             schematic_positions: HashMap::new(),
             outline_polygon: None,
             pin_swap_history: Vec::new(),
-            bundles: Vec::new(), texts: Vec::new(),
-        }
+            bundles: Vec::new(), texts: Vec::new(), rf: Default::default(), }
     }
 
     #[test]
@@ -10756,8 +10834,7 @@ mod tests {
             schematic_positions: HashMap::new(),
             outline_polygon: None,
             pin_swap_history: Vec::new(),
-            bundles: Vec::new(), texts: Vec::new(),
-        };
+            bundles: Vec::new(), texts: Vec::new(), rf: Default::default(), };
 
         let mut grid = RoutingGrid::new(&board, 0.20, None);
         let router = AutoRouter::new(3).with_allow_component_nudge(true);
@@ -10857,8 +10934,7 @@ mod tests {
             schematic_positions: HashMap::new(),
             outline_polygon: None,
             pin_swap_history: Vec::new(),
-            bundles: Vec::new(), texts: Vec::new(),
-        };
+            bundles: Vec::new(), texts: Vec::new(), rf: Default::default(), };
 
         let mut grid = RoutingGrid::new(&route_board, 0.20, None);
         let stop = Arc::new(AtomicBool::new(false));
@@ -10971,8 +11047,7 @@ mod tests {
             schematic_positions: HashMap::new(),
             outline_polygon: None,
             pin_swap_history: Vec::new(),
-            bundles: Vec::new(), texts: Vec::new(),
-        };
+            bundles: Vec::new(), texts: Vec::new(), rf: Default::default(), };
 
         let mut grid = RoutingGrid::new(&board, 0.20, None);
         let router = AutoRouter::new(3);
@@ -11158,8 +11233,7 @@ mod tests {
             schematic_positions: HashMap::new(),
             outline_polygon: None,
             pin_swap_history: Vec::new(),
-            bundles: Vec::new(), texts: Vec::new(),
-        };
+            bundles: Vec::new(), texts: Vec::new(), rf: Default::default(), };
 
         let grid = RoutingGrid::new(&board, 0.20, None);
         let router = AutoRouter::new(3);
@@ -11230,8 +11304,7 @@ mod tests {
             schematic_positions: HashMap::new(),
             outline_polygon: None,
             pin_swap_history: Vec::new(),
-            bundles: Vec::new(), texts: Vec::new(),
-        };
+            bundles: Vec::new(), texts: Vec::new(), rf: Default::default(), };
 
         let grid = RoutingGrid::new(&board, 0.20, None);
         let router = AutoRouter::new(3);
@@ -11310,8 +11383,7 @@ mod tests {
             schematic_positions: HashMap::new(),
             outline_polygon: None,
             pin_swap_history: Vec::new(),
-            bundles: Vec::new(), texts: Vec::new(),
-        };
+            bundles: Vec::new(), texts: Vec::new(), rf: Default::default(), };
 
         let mut grid = RoutingGrid::new(&board, 0.20, None);
         grid.rasterize_obstacles(&board);
@@ -11407,8 +11479,7 @@ mod tests {
             schematic_positions: HashMap::new(),
             outline_polygon: None,
             pin_swap_history: Vec::new(),
-            bundles: Vec::new(), texts: Vec::new(),
-        };
+            bundles: Vec::new(), texts: Vec::new(), rf: Default::default(), };
 
         let mut grid = RoutingGrid::new(&board, 0.20, None);
         let router = AutoRouter::new(3);
@@ -11484,8 +11555,7 @@ mod tests {
             schematic_positions: HashMap::new(),
             outline_polygon: None,
             pin_swap_history: Vec::new(),
-            bundles: Vec::new(), texts: Vec::new(),
-        };
+            bundles: Vec::new(), texts: Vec::new(), rf: Default::default(), };
 
         let mut grid = RoutingGrid::new(&board, 0.20, None);
         assert_eq!(board.vias.len(), 1);
@@ -11568,8 +11638,7 @@ mod tests {
             schematic_positions: HashMap::new(),
             outline_polygon: None,
             pin_swap_history: Vec::new(),
-            bundles: Vec::new(), texts: Vec::new(),
-        };
+            bundles: Vec::new(), texts: Vec::new(), rf: Default::default(), };
 
         let grid = RoutingGrid::new(&board, 0.20, None);
         assert_eq!(board.vias.len(), 1);
@@ -11671,8 +11740,7 @@ mod tests {
             schematic_positions: HashMap::new(),
             outline_polygon: None,
             pin_swap_history: Vec::new(),
-            bundles: Vec::new(), texts: Vec::new(),
-        };
+            bundles: Vec::new(), texts: Vec::new(), rf: Default::default(), };
 
         let mut grid = RoutingGrid::new(&board, 0.20, None);
         grid.rasterize_obstacles(&board);
@@ -11773,8 +11841,7 @@ mod tests {
             schematic_positions: HashMap::new(),
             outline_polygon: None,
             pin_swap_history: Vec::new(),
-            bundles: Vec::new(), texts: Vec::new(),
-        };
+            bundles: Vec::new(), texts: Vec::new(), rf: Default::default(), };
 
         let mut grid = RoutingGrid::new(&board, 0.20, None);
         grid.rasterize_obstacles(&board);
@@ -11821,8 +11888,7 @@ mod tests {
             schematic_positions: HashMap::new(),
             outline_polygon: None,
             pin_swap_history: Vec::new(),
-            bundles: Vec::new(), texts: Vec::new(),
-        };
+            bundles: Vec::new(), texts: Vec::new(), rf: Default::default(), };
 
         let nudge = NudgeEngine::new();
         // Intruder on net 2 from (18.0, 10.20) to (22.0, 10.20), width 0.25
@@ -11900,8 +11966,7 @@ mod tests {
             schematic_positions: HashMap::new(),
             outline_polygon: None,
             pin_swap_history: Vec::new(),
-            bundles: Vec::new(), texts: Vec::new(),
-        };
+            bundles: Vec::new(), texts: Vec::new(), rf: Default::default(), };
 
         let nudge = NudgeEngine::new();
         let shoved = nudge.try_continuous_shove_track(
@@ -11971,8 +12036,7 @@ mod tests {
             schematic_positions: HashMap::new(),
             outline_polygon: None,
             pin_swap_history: Vec::new(),
-            bundles: Vec::new(), texts: Vec::new(),
-        };
+            bundles: Vec::new(), texts: Vec::new(), rf: Default::default(), };
 
         let orig_tracks = board.tracks.clone();
         let nudge = NudgeEngine::new();
@@ -12073,8 +12137,7 @@ mod tests {
             schematic_positions: HashMap::new(),
             outline_polygon: None,
             pin_swap_history: Vec::new(),
-            bundles: Vec::new(), texts: Vec::new(),
-        };
+            bundles: Vec::new(), texts: Vec::new(), rf: Default::default(), };
 
         prune_dangling_tracks_and_vias(&mut board);
 
@@ -12126,8 +12189,7 @@ mod tests {
             schematic_positions: HashMap::new(),
             outline_polygon: None,
             pin_swap_history: Vec::new(),
-            bundles: Vec::new(), texts: Vec::new(),
-        };
+            bundles: Vec::new(), texts: Vec::new(), rf: Default::default(), };
 
         let via_dia = 0.60;
         let clearance = 0.20;
@@ -12296,8 +12358,7 @@ mod tests {
             schematic_positions: HashMap::new(),
             outline_polygon: None,
             pin_swap_history: Vec::new(),
-            bundles: Vec::new(), texts: Vec::new(),
-        };
+            bundles: Vec::new(), texts: Vec::new(), rf: Default::default(), };
 
         let mut grid = RoutingGrid::new(&board, 0.10, None);
         let router = AutoRouter::new(3);
@@ -12397,8 +12458,7 @@ mod tests {
             schematic_positions: HashMap::new(),
             outline_polygon: None,
             pin_swap_history: Vec::new(),
-            bundles: Vec::new(), texts: Vec::new(),
-        };
+            bundles: Vec::new(), texts: Vec::new(), rf: Default::default(), };
 
         let mut grid = RoutingGrid::new(&board, 0.10, None);
         let router = AutoRouter::new(3);
@@ -12489,8 +12549,7 @@ mod tests {
             schematic_positions: HashMap::new(),
             outline_polygon: None,
             pin_swap_history: Vec::new(),
-            bundles: Vec::new(), texts: Vec::new(),
-        };
+            bundles: Vec::new(), texts: Vec::new(), rf: Default::default(), };
 
         let mut grid = RoutingGrid::new(&board, 0.10, None);
         let router = AutoRouter::new(3);
@@ -13766,8 +13825,7 @@ mod tests {
             outline_polygon: None,
             pin_swap_history: Vec::new(),
             bundles: Vec::new(),
-            texts: Vec::new(),
-        };
+            texts: Vec::new(), rf: Default::default(), };
 
         let mut grid = RoutingGrid::new(&board, 0.20, Some(vk));
 
@@ -13850,8 +13908,7 @@ mod tests {
             schematic_positions: HashMap::new(),
             outline_polygon: None,
             pin_swap_history: Vec::new(),
-            bundles: Vec::new(), texts: Vec::new(),
-        };
+            bundles: Vec::new(), texts: Vec::new(), rf: Default::default(), };
 
         let mut grid = RoutingGrid::new(&board, 0.20, None);
         let router = AutoRouter::new(4);
@@ -13933,8 +13990,7 @@ mod tests {
             schematic_positions: HashMap::new(),
             outline_polygon: None,
             pin_swap_history: Vec::new(),
-            bundles: Vec::new(), texts: Vec::new(),
-        };
+            bundles: Vec::new(), texts: Vec::new(), rf: Default::default(), };
 
         let router = AutoRouter::new(2);
         let conns = router.extract_connections(&board);
@@ -15148,8 +15204,7 @@ mod tests {
             schematic_positions: HashMap::new(),
             outline_polygon: None,
             pin_swap_history: Vec::new(),
-            bundles: Vec::new(), texts: Vec::new(),
-        };
+            bundles: Vec::new(), texts: Vec::new(), rf: Default::default(), };
 
         let mut grid = RoutingGrid::new(&board, 0.20, None);
         grid.rasterize_obstacles(&board);
@@ -15244,8 +15299,7 @@ mod tests {
             schematic_positions: HashMap::new(),
             outline_polygon: None,
             pin_swap_history: Vec::new(),
-            bundles: Vec::new(), texts: Vec::new(),
-        };
+            bundles: Vec::new(), texts: Vec::new(), rf: Default::default(), };
 
         let router = AutoRouter::new(2);
         let mut grid = RoutingGrid::new(&board, 0.25, None);
@@ -15342,8 +15396,7 @@ mod tests {
             schematic_positions: HashMap::new(),
             outline_polygon: None,
             pin_swap_history: Vec::new(),
-            bundles: Vec::new(), texts: Vec::new(),
-        };
+            bundles: Vec::new(), texts: Vec::new(), rf: Default::default(), };
 
         let mut grid_comp = RoutingGrid::new(&board_comp, 0.25, None);
         grid_comp.rasterize_obstacles(&board_comp);
@@ -15436,8 +15489,7 @@ mod tests {
             schematic_positions: HashMap::new(),
             outline_polygon: None,
             pin_swap_history: Vec::new(),
-            bundles: Vec::new(), texts: Vec::new(),
-        };
+            bundles: Vec::new(), texts: Vec::new(), rf: Default::default(), };
 
         let router = AutoRouter::new(2);
         let mut grid = RoutingGrid::new(&board, 0.25, None);
@@ -15689,8 +15741,7 @@ mod tests {
             schematic_positions: HashMap::new(),
             outline_polygon: None,
             pin_swap_history: Vec::new(),
-            bundles: Vec::new(), texts: Vec::new(),
-        };
+            bundles: Vec::new(), texts: Vec::new(), rf: Default::default(), };
 
         let mut grid = RoutingGrid::new(&board, 0.20, None);
         grid.rasterize_obstacles(&board);

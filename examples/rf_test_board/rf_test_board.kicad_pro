@@ -1,0 +1,96 @@
+{
+  "board": {
+    "design_settings": {
+      "defaults": {
+        "board_outline_line_width": 0.05,
+        "copper_line_width": 0.2,
+        "silk_line_width": 0.1,
+        "zones": {
+          "min_clearance": 0.2,
+          "min_thickness": 0.2,
+          "thermal_relief_gap": 0.5,
+          "thermal_relief_spoke_width": 0.5
+        }
+      },
+      "rules": {
+        "min_clearance": 0.15,
+        "min_track_width": 0.15,
+        "min_via_diameter": 0.5,
+        "min_through_hole_diameter": 0.2,
+        "use_height_for_length_calcs": true
+      }
+    }
+  },
+  "meta": {
+    "filename": "rf_test_board.kicad_pro",
+    "version": 3
+  },
+  "net_settings": {
+    "classes": [
+      {
+        "name": "Default",
+        "clearance": 0.2,
+        "track_width": 0.25,
+        "via_diameter": 0.6,
+        "via_drill": 0.3,
+        "diff_pair_gap": 0.25,
+        "diff_pair_width": 0.2
+      },
+      {
+        "name": "RF_445M",
+        "clearance": 0.25,
+        "track_width": 0.35,
+        "via_diameter": 0.6,
+        "via_drill": 0.3,
+        "priority": 1
+      },
+      {
+        "name": "RF_145M",
+        "clearance": 0.35,
+        "track_width": 0.5,
+        "via_diameter": 0.6,
+        "via_drill": 0.3,
+        "priority": 1
+      },
+      {
+        "name": "Power",
+        "clearance": 0.2,
+        "track_width": 0.4,
+        "via_diameter": 0.6,
+        "via_drill": 0.3
+      }
+    ],
+    "meta": {
+      "version": 5
+    },
+    "netclass_assignments": {},
+    "netclass_patterns": [
+      {
+        "netclass": "RF_445M",
+        "pattern": "RF_*"
+      },
+      {
+        "netclass": "RF_145M",
+        "pattern": "RF_vhf_*"
+      },
+      {
+        "netclass": "Power",
+        "pattern": "+5V"
+      },
+      {
+        "netclass": "Power",
+        "pattern": "GND"
+      }
+    ]
+  },
+  "project": {
+    "files": []
+  },
+  "schematic": {},
+  "sheets": [
+    [
+      "rf_test_board.kicad_sch",
+      ""
+    ]
+  ]
+}

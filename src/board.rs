@@ -3084,6 +3084,8 @@ pub struct Board {
     pub bundles: Vec<BusBundle>,
     /// Top-level board graphic text annotations (`(gr_text ...)`), primarily on `F.SilkS`/`B.SilkS`.
     pub texts: Vec<BoardText>,
+    /// RF net-class geometry and design rules assembled from `RF_<freq>` classes and optional `vulcans_rf.toml`.
+    pub rf: crate::rf::RfContext,
 }
 
 /// A top-level graphic text item `(gr_text ...)` on the PCB (such as silkscreen labels).
@@ -3137,6 +3139,7 @@ impl Default for Board {
             pin_swap_history: Vec::new(),
             bundles: Vec::new(),
             texts: Vec::new(),
+            rf: crate::rf::RfContext::default(),
         }
     }
 }
@@ -3527,6 +3530,7 @@ impl Board {
             pin_swap_history: Vec::new(),
             bundles: Vec::new(),
             texts,
+            rf: crate::rf::RfContext::default(),
         };
 
         if !path.is_empty() {
@@ -3570,6 +3574,9 @@ impl Board {
             if let Some(sch_path) = resolve_sibling_ext(path, &board.raw_content, "kicad_sch") {
                 board.load_schematic_clusters(&sch_path);
             }
+
+            // Resolve RF_<freq> net classes and optional vulcans_rf.toml (errors if RF_* lacks frequency).
+            crate::rf::apply_rf_to_board(&mut board)?;
         }
 
         for fp in &mut board.footprints {

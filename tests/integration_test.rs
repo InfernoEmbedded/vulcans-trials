@@ -1695,3 +1695,50 @@ fn test_save_pcb_overwrites_with_timestamped_backup() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_rf_test_board_loads_with_rf_netclasses_and_stackup() {
+    let pcb_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("examples")
+        .join("rf_test_board")
+        .join("rf_test_board.kicad_pcb");
+    assert!(pcb_path.exists(), "RF test board must exist at {:?}", pcb_path);
+
+    let board = Board::load(pcb_path.to_str().unwrap(), &HashSet::new()).expect("Load RF test board");
+    assert!(
+        board.footprints.len() >= 18,
+        "RF test board should have SMA, relays, attenuator, LPF, drivers, header, shield (got {})",
+        board.footprints.len()
+    );
+    assert_eq!(board.copper_layers().len(), 4, "RF test board must be 4-layer");
+    assert!(board.netclasses.contains_key("RF_445M"));
+    assert!(board.netclasses.contains_key("RF_145M"));
+
+    let rf_in = *board.net_name_to_id.get("RF_in").expect("RF_in");
+    let rf_vhf = *board.net_name_to_id.get("RF_vhf_in").expect("RF_vhf_in");
+    assert_eq!(board.net_to_class.get("RF_in").map(String::as_str), Some("RF_445M"));
+    assert_eq!(board.net_to_class.get("RF_vhf_in").map(String::as_str), Some("RF_145M"));
+
+    assert!(board.rf.nets.contains_key(&rf_in), "RF_in must be in RF context");
+    assert!(board.rf.nets.contains_key(&rf_vhf), "RF_vhf_in must be in RF context");
+    let uhf = board.rf.nets.get(&rf_in).unwrap();
+    let vhf = board.rf.nets.get(&rf_vhf).unwrap();
+    assert!((uhf.f_max_hz - 445e6).abs() < 1.0);
+    assert!((vhf.f_max_hz - 145e6).abs() < 1.0);
+    assert_eq!(uhf.harmonic, 3);
+    assert!((uhf.impedance - 50.0).abs() < 1e-6);
+    assert!(uhf.track_width(0) > 0.1 && uhf.cpwg_gap(0) > 0.05);
+    assert!(uhf.lambda_eff_mm > 10.0);
+    assert!(board.rf.stackup.is_some());
+
+    // Shield can footprint must be present with GND pads.
+    let shield = board
+        .footprints
+        .iter()
+        .find(|fp| fp.reference == "SH1")
+        .expect("SH1 shield can");
+    assert!(
+        shield.pads.iter().any(|p| p.net_name == "GND"),
+        "Shield ground pads must be on GND"
+    );
+}
