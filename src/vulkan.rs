@@ -6118,9 +6118,11 @@ impl VulkanEngine {
                 ],
             });
 
-            let iterations = ((gw + gh + (gw * gh / 2).min(512) + layers * 4)
+            let manhattan = src.0.abs_diff(dst.0) + src.1.abs_diff(dst.1);
+            let max_grid_iters = (gw + gh + (gw * gh / 2).min(512) + layers * 4).min(1024);
+            let iterations = ((manhattan * 2 + 128 + layers * 4)
                 .max(32)
-                .min(4096)) as u32;
+                .min(max_grid_iters)) as u32;
             let final_wf_buf = if iterations % 2 == 1 { &pool.dist_b_buf } else { &pool.dist_a_buf };
 
             let bg_bt = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -6150,14 +6152,16 @@ impl VulkanEngine {
                 ],
             });
 
-            let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("WavefrontSolve CommandEncoder"),
-            });
-
             let wg_x = (gw as u32 + 15) / 16;
             let wg_y = (gh as u32 + 15) / 16;
             let wg_z = layers as u32;
 
+            // Submit the route-cost initialization pass + wavefront relaxations in bounded chunks
+            // so a single Vulkan command buffer never triggers GPU watchdog resets on RADV/amdgpu.
+            const WAVEFRONT_PASSES_PER_SUBMIT: u32 = 128;
+            let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("WavefrontSolve RouteCost CommandEncoder"),
+            });
             {
                 let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label: Some("WavefrontSolve RouteCost Pass"),
@@ -6168,14 +6172,26 @@ impl VulkanEngine {
                 cpass.dispatch_workgroups(wg_x, wg_y, wg_z);
             }
 
-            for iter in 0..iterations {
-                let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("WavefrontSolve Relax Pass"),
-                    timestamp_writes: None,
-                });
-                cpass.set_pipeline(&self.wavefront_pipeline);
-                cpass.set_bind_group(0, if iter % 2 == 0 { &bg_wf_ab } else { &bg_wf_ba }, &[]);
-                cpass.dispatch_workgroups(wg_x, wg_y, wg_z);
+            let mut iter = 0u32;
+            while iter < iterations {
+                let chunk_end = (iter + WAVEFRONT_PASSES_PER_SUBMIT).min(iterations);
+                for cur in iter..chunk_end {
+                    let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        label: Some("WavefrontSolve Relax Pass"),
+                        timestamp_writes: None,
+                    });
+                    cpass.set_pipeline(&self.wavefront_pipeline);
+                    cpass.set_bind_group(0, if cur % 2 == 0 { &bg_wf_ab } else { &bg_wf_ba }, &[]);
+                    cpass.dispatch_workgroups(wg_x, wg_y, wg_z);
+                }
+                iter = chunk_end;
+                if iter < iterations {
+                    self.queue.submit(Some(encoder.finish()));
+                    self.device.poll(wgpu::Maintain::Wait);
+                    encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("WavefrontSolve RelaxChunk CommandEncoder"),
+                    });
+                }
             }
 
             {
@@ -6912,6 +6928,17 @@ impl VulkanEngine {
         let nc = candidates.len();
         if nc == 0 {
             return Some(Vec::new());
+        }
+        // Chunk large candidate arrays so workgroup counts and storage buffer sizes stay
+        // strictly within WebGPU/Vulkan limits (max_compute_workgroups_per_dimension = 65535).
+        const MAX_DRC_CANDIDATES_PER_DISPATCH: usize = 262_144;
+        if nc > MAX_DRC_CANDIDATES_PER_DISPATCH {
+            let mut all = Vec::with_capacity(nc);
+            for chunk in candidates.chunks(MAX_DRC_CANDIDATES_PER_DISPATCH) {
+                let res = self.evaluate_drc_candidates_vulkan(pads, tracks, vias, chunk)?;
+                all.extend(res);
+            }
+            return Some(all);
         }
 
         let _guard = self.dispatch_lock.lock().ok()?;

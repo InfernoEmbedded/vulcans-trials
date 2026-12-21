@@ -191,6 +191,7 @@ def build_pcm_package(
 
             for arcname in [f"plugins/bin/{bin_name}", f"bin/{bin_name}"]:
                 zinfo = zipfile.ZipInfo(arcname)
+                zinfo.create_system = 3  # UNIX so external_attr permissions are preserved
                 zinfo.date_time = time.gmtime(time.time())[:6]
                 zinfo.compress_type = zipfile.ZIP_DEFLATED
                 # Set executable permission (0o755 | regular file)

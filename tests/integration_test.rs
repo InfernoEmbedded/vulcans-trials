@@ -1695,3 +1695,80 @@ fn test_save_pcb_overwrites_with_timestamped_backup() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_issue1_circular_courtyard_placement_and_netclass_width_routing_e2e() {
+    let dir = std::env::temp_dir().join(format!("vulcans_issue1_e2e_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let pcb_path = dir.join("psu_test.kicad_pcb");
+    let pro_path = dir.join("psu_test.kicad_pro");
+    let out_path = dir.join("psu_test_out.kicad_pcb");
+
+    let pcb = r#"(kicad_pcb (version 20240108) (generator "pcbnew")
+  (layers (0 "F.Cu" signal) (31 "B.Cu" signal) (44 "Edge.Cuts" user))
+  (net 0 "")
+  (net 1 "VBUS_PWR")
+  (gr_rect (start 0 0) (end 50 40) (layer "Edge.Cuts"))
+  (footprint "Capacitor_THT:CP_Radial_D10.0mm_P5.00mm"
+    (layer "F.Cu") (at 15 20)
+    (property "Reference" "C1" (at 0 -6 0) (layer "F.SilkS"))
+    (property "Value" "2200µF/63V" (at 0 6 0) (layer "F.Fab"))
+    (fp_circle (center 2.5 0) (end 7.75 0) (layer "F.CrtYd"))
+    (pad "1" thru_hole rect (at 0 0) (size 1.6 1.6) (drill 0.8) (layers "*.Cu") (net 1 "VBUS_PWR"))
+    (pad "2" thru_hole circle (at 5 0) (size 1.6 1.6) (drill 0.8) (layers "*.Cu"))
+  )
+  (footprint "Resistor_THT:R_Axial"
+    (layer "F.Cu") (at 18 21)
+    (property "Reference" "R1" (at 0 -2 0) (layer "F.SilkS"))
+    (property "Value" "10kΩ" (at 0 2 0) (layer "F.Fab"))
+    (fp_rect (start -2.5 -1.2) (end 2.5 1.2) (layer "F.CrtYd"))
+    (pad "1" thru_hole circle (at -2 0) (size 1.4 1.4) (drill 0.7) (layers "*.Cu") (net 1 "VBUS_PWR"))
+    (pad "2" thru_hole circle (at 2 0) (size 1.4 1.4) (drill 0.7) (layers "*.Cu"))
+  )
+)"#;
+    let pro = r#"{
+      "net_settings": {
+        "classes": [
+          { "name": "Default", "track_width": 0.25, "clearance": 0.20 },
+          { "name": "PowerRail", "track_width": 0.60, "clearance": 0.25, "via_diameter": 0.80, "via_drill": 0.40 }
+        ],
+        "netclass_patterns": [
+          { "pattern": "*PWR*", "netclass": "PowerRail" }
+        ]
+      }
+    }"#;
+    fs::write(&pcb_path, pcb).unwrap();
+    fs::write(&pro_path, pro).unwrap();
+
+    let mut board = Board::load(pcb_path.to_str().unwrap(), &HashSet::new()).unwrap();
+    assert_eq!(board.get_netclass_for_net(1).name, "PowerRail");
+    assert!((board.get_netclass_for_net(1).track_width - 0.60).abs() < 1e-6);
+
+    let cfg = PlacementConfig {
+        duration_secs: 2,
+        min_spacing_mm: 0.25,
+        allow_layer_flip: false,
+        vulkan: None,
+        ..PlacementConfig::default()
+    };
+    let init = PlacementState::from_board(&board, &cfg);
+    assert!(init.overlaps > 0, "R1 starts overlapping C1's circular courtyard");
+    let legal = legalize_placement(&board, &cfg, init, None);
+    assert_eq!(legal.overlaps, 0, "Legalizer must resolve circular courtyard overlap");
+    legal.apply_to_board(&mut board);
+
+    let mut grid = RoutingGrid::new(&board, 0.20, None);
+    let router = AutoRouter::new(5);
+    let (done, total) = router.route_all(&mut board, &mut grid, None, Arc::new(AtomicBool::new(false)));
+    assert_eq!(done, total);
+    let max_w = board.tracks.iter().filter(|t| t.net_id == 1).map(|t| t.width).fold(0.0_f64, f64::max);
+    assert!((max_w - 0.60).abs() < 1e-3, "Expected 0.60 mm routed width for PowerRail, got {:.3}", max_w);
+
+    board.save_pcb(&out_path).expect("save_pcb must succeed with UTF-8 values");
+    let saved = fs::read_to_string(&out_path).unwrap();
+    assert!(saved.contains("2200µF/63V"));
+    assert!(saved.contains("10kΩ"));
+
+    let _ = fs::remove_dir_all(&dir);
+}

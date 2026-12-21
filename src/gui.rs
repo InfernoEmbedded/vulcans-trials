@@ -1312,9 +1312,12 @@ impl VulcansTrialsApp {
         let pcb_path = PathBuf::from(&self.output_path);
         let ses_path = pcb_path.with_extension("ses");
         let was_existing = pcb_path.exists();
+        let vk_ref = self.vulkan.as_ref();
         let board_clone = {
-            let mut g = self.live.lock().unwrap();
-            if let Err(e) = g.board.save_pcb(&pcb_path) {
+            let Ok(mut g) = self.live.lock() else {
+                return false;
+            };
+            if let Err(e) = g.board.save_pcb_with_gpu(&pcb_path, vk_ref) {
                 g.push_log(format!("[Error] {}", e));
                 return false;
             }
@@ -1645,6 +1648,7 @@ impl VulcansTrialsApp {
                 run_auto_placer(&mut working_board, &cfg, Some(Arc::clone(&live)), Arc::clone(&stop_flag));
             }
 
+            let vk_for_save = vulkan.clone();
             if do_route && !stop_flag.load(Ordering::Relaxed) {
                 working_board.set_allow_via_in_pad(allow_via_in_pad);
                 let mut grid = RoutingGrid::new(&working_board, grid_res, vulkan)
@@ -1663,9 +1667,16 @@ impl VulcansTrialsApp {
                 );
             }
 
-            if !out_path.is_empty() {
+            if stop_flag.load(Ordering::Relaxed) {
+                if let Ok(mut g) = live.lock() {
+                    g.board = working_board;
+                    g.phase = TrialPhase::Idle;
+                    g.status_text = "Stopped by user".to_string();
+                    g.push_log("[Stopped] Trial cancelled by user.".to_string());
+                }
+            } else if !out_path.is_empty() {
                 let pcb_path = Path::new(&out_path);
-                if let Err(e) = working_board.save_pcb(pcb_path) {
+                if let Err(e) = working_board.save_pcb_with_gpu(pcb_path, vk_for_save.as_ref()) {
                     if let Ok(mut g) = live.lock() {
                         g.phase = TrialPhase::Completed;
                         g.push_log(format!("[Error] Failed to save {}: {}", out_path, e));

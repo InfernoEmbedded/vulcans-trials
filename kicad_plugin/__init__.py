@@ -11,6 +11,7 @@ KiCad IPC socket streaming when available, and launches Vulcan's Trials.
 import os
 import shutil
 import socket
+import stat
 import subprocess
 import sys
 
@@ -41,8 +42,16 @@ def find_binary() -> str | None:
         os.path.join(plugin_dir, exe_name),
     ]
     for c in bundled_candidates:
-        if c and os.path.isfile(c) and (is_win or os.access(c, os.X_OK)):
-            return os.path.abspath(c)
+        if c and os.path.isfile(c):
+            if not is_win and not os.access(c, os.X_OK):
+                # KiCad PCM's wxZipInputStream drops UNIX +x bits on extract; restore them.
+                try:
+                    st_mode = os.stat(c).st_mode
+                    os.chmod(c, st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+                except OSError:
+                    pass
+            if is_win or os.access(c, os.X_OK):
+                return os.path.abspath(c)
 
     # 2. Environment variable override
     env_bin = os.environ.get("VULCANS_TRIALS_BIN")
@@ -155,6 +164,12 @@ def trigger_kicad_revert_ipc(endpoint: str | None = None) -> bool:
         sock = NngSocket()
         if libnng.nng_req0_open(ctypes.byref(sock)) != 0:
             return False
+        # Bound send/recv waits so external callers can never hang indefinitely
+        try:
+            libnng.nng_setopt_ms(sock, b"send-timeout\0", ctypes.c_int32(2000))
+            libnng.nng_setopt_ms(sock, b"recv-timeout\0", ctypes.c_int32(2000))
+        except Exception:
+            pass
         uri = f"ipc://{endpoint}\0".encode("utf-8")
         if libnng.nng_dial(sock, uri, None, 0) != 0:
             libnng.nng_close(sock)
@@ -289,13 +304,14 @@ if HAS_GUI:
             if cur_ses_mtime > self.last_ses_mtime or cur_pcb_mtime > self.last_pcb_mtime:
                 self.last_ses_mtime = cur_ses_mtime
                 self.last_pcb_mtime = cur_pcb_mtime
-                if not trigger_kicad_revert_ipc():
-                    if os.path.exists(self.ses_path):
-                        import_ses_with_view_refresh(self.board, self.ses_path)
-                    try:
-                        pcbnew.Refresh()
-                    except Exception:
-                        pass
+                # Never call blocking IPC (libnng) from KiCad's wx main GUI thread:
+                # KiCad dispatches IPC commands onto the same GUI thread, causing a deadlock.
+                if os.path.exists(self.ses_path):
+                    import_ses_with_view_refresh(self.board, self.ses_path)
+                try:
+                    pcbnew.Refresh()
+                except Exception:
+                    pass
 
     _ACTIVE_WATCHER = None
 
@@ -336,17 +352,34 @@ if HAS_GUI:
 
             ipc_ep = get_ipc_endpoint()
             if ipc_ep:
-                connect_ipc(ipc_ep)
-                cmd.extend(["--ipc", ipc_ep])
+                # Do NOT probe/dial KiCad's IPC socket synchronously from Pcbnew's GUI thread;
+                # hand the endpoint directly to the external vulcans-trials process.
+                cmd.extend(["--kicad-ipc", ipc_ep])
+                if _ACTIVE_WATCHER is not None:
+                    try:
+                        _ACTIVE_WATCHER.Stop()
+                    except Exception:
+                        pass
+                    _ACTIVE_WATCHER = None
+            else:
+                # KiCad 8 / IPC-disabled fallback: watch for saved .ses files and refresh view.
+                try:
+                    if _ACTIVE_WATCHER is not None:
+                        _ACTIVE_WATCHER.Stop()
+                    _ACTIVE_WATCHER = VulcanBoardWatcher(board, board_path, ses_path)
+                    _ACTIVE_WATCHER.Start(1000)
+                except Exception:
+                    pass
 
-            # Start watcher in PCBNEW to auto-import / refresh when Vulcan's Trials saves
-            try:
-                _ACTIVE_WATCHER = VulcanBoardWatcher(board, board_path, ses_path)
-                _ACTIVE_WATCHER.Start(1000)
-            except Exception:
-                pass
-
-            subprocess.Popen(cmd)
+            popen_kwargs: dict = {"close_fds": True}
+            if sys.platform.startswith("win"):
+                popen_kwargs["creationflags"] = (
+                    getattr(subprocess, "DETACHED_PROCESS", 0)
+                    | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+                )
+            else:
+                popen_kwargs["start_new_session"] = True
+            subprocess.Popen(cmd, **popen_kwargs)
 
 
 try:

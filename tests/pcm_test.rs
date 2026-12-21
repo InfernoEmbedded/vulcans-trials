@@ -351,4 +351,100 @@ fn test_windows_rc_script_and_build_script_exist() {
     assert!(build_text.contains("cargo:rerun-if-changed=assets/vulcans-trials.rc"));
 }
 
+#[test]
+fn test_pcm_zip_unix_exec_permissions_and_plugin_self_heal_no_gui_ipc_deadlock() {
+    let root = get_workspace_root();
+    let temp_dir = create_temp_dir("exec_perm");
+    let script_path = root.join("kicad_plugin").join("build_pcm.py");
+
+    // Create a mock binary lacking +x on disk to verify build_pcm.py still packages it as UNIX 0o755
+    let mock_bin = temp_dir.join("vulcans-trials");
+    fs::write(&mock_bin, b"\x7fELFmock").unwrap();
+
+    let output = Command::new(python_cmd())
+        .arg(&script_path)
+        .arg("--out-dir")
+        .arg(&temp_dir)
+        .arg("--bin")
+        .arg(&mock_bin)
+        .arg("--platform")
+        .arg("linux")
+        .arg("--arch")
+        .arg("x86_64")
+        .current_dir(&root)
+        .output()
+        .expect("Failed to run build_pcm.py");
+    assert!(output.status.success());
+
+    let zip_path = temp_dir.join("com.infernoembedded.vulcans-trials_v1.0.0_linux_x86_64_pcm.zip");
+    let perm_script = r#"
+import stat, sys, zipfile
+z = zipfile.ZipFile(sys.argv[1])
+for name in ('plugins/bin/vulcans-trials', 'bin/vulcans-trials'):
+    info = z.getinfo(name)
+    assert info.create_system == 3, f'{name} create_system={info.create_system}'
+    mode = (info.external_attr >> 16) & 0o7777
+    assert mode == 0o755, f'{name} mode={oct(mode)}'
+    assert stat.S_ISREG(info.external_attr >> 16), f'{name} not regular file'
+"#;
+    let perm_check = Command::new(python_cmd())
+        .arg("-c")
+        .arg(perm_script)
+        .arg(&zip_path)
+        .output()
+        .expect("Failed to check zip permissions");
+    assert!(
+        perm_check.status.success(),
+        "ZIP UNIX +x check failed: {}",
+        String::from_utf8_lossy(&perm_check.stderr)
+    );
+
+    // Verify find_binary() restores +x on a non-executable bundled binary (simulating wxZipInputStream)
+    // and that VulcansTrialsPlugin.Run() / VulcanBoardWatcher.Notify() never invoke blocking IPC on GUI thread.
+    let plugin_src = root.join("kicad_plugin").join("__init__.py");
+    let py_script = r#"
+import importlib.util, os, shutil, sys, tempfile
+d = tempfile.mkdtemp(prefix='vulcans_plug_test_')
+try:
+    plug_copy = os.path.join(d, '__init__.py')
+    shutil.copy2(sys.argv[1], plug_copy)
+    os.makedirs(os.path.join(d, 'bin'), exist_ok=True)
+    exe = 'vulcans-trials.exe' if sys.platform.startswith('win') else 'vulcans-trials'
+    bpath = os.path.join(d, 'bin', exe)
+    with open(bpath, 'wb') as f:
+        f.write(b'#!/bin/sh\nexit 0\n')
+    if not sys.platform.startswith('win'):
+        os.chmod(bpath, 0o644)
+        assert not os.access(bpath, os.X_OK)
+    spec = importlib.util.spec_from_file_location('vt_test_plug', plug_copy)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    found = mod.find_binary()
+    assert found == os.path.abspath(bpath), f'got {found} expected {bpath}'
+    if not sys.platform.startswith('win'):
+        assert os.access(bpath, os.X_OK), 'find_binary must chmod +x bundled binary'
+    src = open(plug_copy, 'r', encoding='utf-8').read()
+    run_body = src.split('def Run(self):', 1)[1]
+    assert 'connect_ipc(' not in run_body, 'Run() must not call synchronous connect_ipc on GUI thread'
+    notify_body = src.split('def Notify(self):', 1)[1].split('class VulcansTrialsPlugin', 1)[0]
+    assert 'trigger_kicad_revert_ipc(' not in notify_body, 'Notify() must not call blocking IPC on GUI thread'
+finally:
+    shutil.rmtree(d, ignore_errors=True)
+"#;
+    let py_check = Command::new(python_cmd())
+        .arg("-c")
+        .arg(py_script)
+        .arg(&plugin_src)
+        .output()
+        .expect("Failed to run plugin python checks");
+    assert!(
+        py_check.status.success(),
+        "Plugin check failed:\nSTDOUT:\n{}\nSTDERR:\n{}",
+        String::from_utf8_lossy(&py_check.stdout),
+        String::from_utf8_lossy(&py_check.stderr)
+    );
+
+    let _ = fs::remove_dir_all(&temp_dir);
+}
+
 

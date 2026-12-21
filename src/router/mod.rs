@@ -1677,16 +1677,29 @@ impl AutoRouter {
                 conn.netclass.diff_pair_width = conn.netclass.diff_pair_width.min(0.20);
                 conn.netclass.diff_pair_gap = conn.netclass.diff_pair_gap.min(0.15);
             }
-            if is_passive_terminal {
-                if !is_power_net && !conn.netclass.name.starts_with("Power") && conn.netclass.name != "P1P2_Bus" {
-                    conn.netclass.track_width = conn.netclass.track_width.min(0.15);
-                    conn.netclass.via_dia = conn.netclass.via_dia.min(0.60);
-                    let min_annular = board.design_rules().min_via_annular_width;
-                    let min_drill = board.design_rules().min_via_drill;
-                    if (conn.netclass.via_dia - conn.netclass.via_drill) * 0.5 < min_annular - 1e-4 {
-                        conn.netclass.via_drill = (conn.netclass.via_dia - 2.0 * min_annular).max(min_drill);
-                        conn.netclass.via_dia = conn.netclass.via_dia.max(conn.netclass.via_drill + 2.0 * min_annular);
-                    }
+            // Only allow localized 0.15 mm search neck-down on SMD R*/C* passives carrying standard
+            // <= 0.25 mm signal netclasses; THT passives and wider/custom netclasses keep their full
+            // configured netclass width throughout routing.
+            let is_smd_passive = is_passive_terminal
+                && [conn.start_fp, conn.end_fp].iter().any(|&fp_idx| {
+                    board.footprints.get(fp_idx).is_some_and(|fp| {
+                        (fp.reference.starts_with('R') || fp.reference.starts_with('C'))
+                            && fp.pads.iter().all(|p| !p.is_through_hole)
+                    })
+                });
+            if is_smd_passive
+                && conn.netclass.track_width <= 0.25 + 1e-4
+                && !is_power_net
+                && !conn.netclass.name.starts_with("Power")
+                && conn.netclass.name != "P1P2_Bus"
+            {
+                conn.netclass.track_width = conn.netclass.track_width.min(0.15);
+                conn.netclass.via_dia = conn.netclass.via_dia.min(0.60);
+                let min_annular = board.design_rules().min_via_annular_width;
+                let min_drill = board.design_rules().min_via_drill;
+                if (conn.netclass.via_dia - conn.netclass.via_drill) * 0.5 < min_annular - 1e-4 {
+                    conn.netclass.via_drill = (conn.netclass.via_dia - 2.0 * min_annular).max(min_drill);
+                    conn.netclass.via_dia = conn.netclass.via_dia.max(conn.netclass.via_drill + 2.0 * min_annular);
                 }
             }
         }
@@ -2887,14 +2900,19 @@ impl AutoRouter {
                                 if concurrent_gpu_reqs.is_empty() || stop_flag.load(AtomicOrdering::Relaxed) {
                                     return Vec::new();
                                 }
-                                let wf_reqs: Vec<(GridNode, GridNode, usize, f32)> =
-                                    concurrent_gpu_reqs.iter().map(|(_, r)| *r).collect();
-                                let wf_paths = self.solve_batch_gpu_wavefront_paths(grid, &wf_reqs, 1);
-                                concurrent_gpu_reqs
-                                    .iter()
-                                    .map(|(c_idx, _)| *c_idx)
-                                    .zip(wf_paths)
-                                    .collect()
+                                let mut out = Vec::with_capacity(concurrent_gpu_reqs.len());
+                                for chunk in concurrent_gpu_reqs.chunks(2) {
+                                    if stop_flag.load(AtomicOrdering::Relaxed) {
+                                        break;
+                                    }
+                                    let wf_reqs: Vec<(GridNode, GridNode, usize, f32)> =
+                                        chunk.iter().map(|(_, r)| *r).collect();
+                                    let wf_paths = self.solve_batch_gpu_wavefront_paths(grid, &wf_reqs, 1);
+                                    for ((c_idx, _), p) in chunk.iter().zip(wf_paths) {
+                                        out.push((*c_idx, p));
+                                    }
+                                }
+                                out
                             },
                         );
 
@@ -2925,12 +2943,17 @@ impl AutoRouter {
                             })
                             .collect();
                         if !missing_gpu_reqs.is_empty() && !stop_flag.load(AtomicOrdering::Relaxed) {
-                            let wf_reqs: Vec<(GridNode, GridNode, usize, f32)> =
-                                missing_gpu_reqs.iter().map(|(_, r)| *r).collect();
-                            let wf_paths = self.solve_batch_gpu_wavefront_paths(grid, &wf_reqs, 1);
-                            for ((conn_idx, _), wf_opt) in missing_gpu_reqs.into_iter().zip(wf_paths.into_iter()) {
-                                if let Some(p) = wf_opt {
-                                    raw_candidates.push((conn_idx, PORTFOLIO_VARIANTS.len(), p));
+                            for chunk in missing_gpu_reqs.chunks(2) {
+                                if stop_flag.load(AtomicOrdering::Relaxed) {
+                                    break;
+                                }
+                                let wf_reqs: Vec<(GridNode, GridNode, usize, f32)> =
+                                    chunk.iter().map(|(_, r)| *r).collect();
+                                let wf_paths = self.solve_batch_gpu_wavefront_paths(grid, &wf_reqs, 1);
+                                for ((conn_idx, _), wf_opt) in chunk.iter().zip(wf_paths.into_iter()) {
+                                    if let Some(p) = wf_opt {
+                                        raw_candidates.push((*conn_idx, PORTFOLIO_VARIANTS.len(), p));
+                                    }
                                 }
                             }
                         }
@@ -3676,6 +3699,28 @@ impl AutoRouter {
         self.reconstruct_tracks_and_vias(board, grid, &connections, &routed_paths, &escape_stubs);
         crate::memlog::checkpoint_board("route_all::after_reconstruct_tracks_and_vias", board);
 
+        if stop_flag.load(AtomicOrdering::Relaxed) {
+            let done = (0..total_conns)
+                .filter(|&i| Self::is_connection_electrically_connected(board, &connections[i]))
+                .count();
+            if let Some(ref st) = live {
+                if let Ok(mut g) = st.lock() {
+                    g.board.tracks = board.tracks.clone();
+                    g.board.arcs = board.arcs.clone();
+                    g.board.vias = board.vias.clone();
+                    g.board.footprints = board.footprints.clone();
+                    g.routed_conns = done;
+                    g.total_conns = total_conns;
+                    g.status_text = format!("Stopped ({}/{} routed)", done, total_conns);
+                    g.push_log(format!(
+                        "[Auto-Router] Stopped by user: {}/{} connections routed.",
+                        done, total_conns
+                    ));
+                }
+            }
+            return (done, total_conns);
+        }
+
         let reduce_vias_guarded = |board: &mut Board, grid: &mut RoutingGrid, config: &RoutingConfig| {
             let pre_connected: Vec<bool> = (0..total_conns)
                 .map(|i| Self::is_connection_electrically_connected(board, &connections[i]))
@@ -3968,6 +4013,9 @@ impl AutoRouter {
                                          routed_paths: &mut Vec<Option<Vec<GridNode>>>,
                                          widen_after: bool| {
             for conn_idx in 0..total_conns {
+                if stop_flag.load(AtomicOrdering::Relaxed) {
+                    break;
+                }
                 let conn = &connections[conn_idx];
                 if !Self::is_connection_electrically_connected(board, conn) {
                     if let Some(rp) = repair_single_conn(board, grid, conn, widen_after) {
@@ -17951,5 +17999,72 @@ mod tests {
         assert_eq!(violations[0].net_b_name, "CLK_FAST");
         assert!((violations[0].coupled_length_mm - 20.0).abs() < 1e-3);
         assert!((violations[0].max_allowed_mm - 15.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn test_router_preserves_custom_netclass_track_width_on_passive_terminals() {
+        let pcb = r#"(kicad_pcb (version 20240108) (generator "pcbnew")
+  (layers (0 "F.Cu" signal) (31 "B.Cu" signal) (44 "Edge.Cuts" user))
+  (net 0 "")
+  (net 1 "SUPPLY_RAIL")
+  (gr_rect (start 0 0) (end 40 30) (layer "Edge.Cuts"))
+  (footprint "Resistor_SMD:R_0805"
+    (layer "F.Cu") (at 8 15)
+    (property "Reference" "R1" (at 0 -2 0) (layer "F.SilkS"))
+    (fp_rect (start -1.5 -1.0) (end 1.5 1.0) (layer "F.CrtYd"))
+    (pad "1" smd rect (at -1.0 0) (size 1.0 1.2) (layers "F.Cu") (net 1 "SUPPLY_RAIL"))
+    (pad "2" smd rect (at 1.0 0) (size 1.0 1.2) (layers "F.Cu"))
+  )
+  (footprint "Capacitor_SMD:C_0805"
+    (layer "F.Cu") (at 30 15)
+    (property "Reference" "C1" (at 0 -2 0) (layer "F.SilkS"))
+    (fp_rect (start -1.5 -1.0) (end 1.5 1.0) (layer "F.CrtYd"))
+    (pad "1" smd rect (at -1.0 0) (size 1.0 1.2) (layers "F.Cu") (net 1 "SUPPLY_RAIL"))
+    (pad "2" smd rect (at 1.0 0) (size 1.0 1.2) (layers "F.Cu"))
+  )
+)"#;
+        let mut board = Board::from_content_with_path(pcb, "", &HashSet::new()).unwrap();
+        let pro = r#"{
+          "net_settings": {
+            "classes": [
+              { "name": "Default", "track_width": 0.25, "clearance": 0.20 },
+              { "name": "Supply", "track_width": 0.60, "clearance": 0.25, "via_diameter": 0.80, "via_drill": 0.40 }
+            ],
+            "netclass_patterns": [
+              { "pattern": "*SUPPLY*", "netclass": "Supply" }
+            ]
+          }
+        }"#;
+        board.apply_project_netclasses_str(pro);
+        assert!((board.get_netclass_for_net(1).track_width - 0.60).abs() < 1e-6);
+
+        let mut grid = RoutingGrid::new(&board, 0.20, None);
+        let router = AutoRouter::new(4);
+        let stop = Arc::new(AtomicBool::new(false));
+        let (done, total) = router.route_all(&mut board, &mut grid, None, stop);
+        assert_eq!(done, total);
+        assert!(done >= 1);
+        let max_w = board
+            .tracks
+            .iter()
+            .filter(|t| t.net_id == 1)
+            .map(|t| t.width)
+            .fold(0.0_f64, f64::max);
+        assert!(
+            (max_w - 0.60).abs() < 1e-3,
+            "Custom Supply netclass track width must remain 0.60mm on passive R1/C1 terminals, got {:.3}mm",
+            max_w
+        );
+    }
+
+    #[test]
+    fn test_router_stop_flag_halts_immediately() {
+        let mut board = make_router_test_board();
+        let mut grid = RoutingGrid::new(&board, 0.20, None);
+        let router = AutoRouter::new(10);
+        let stop = Arc::new(AtomicBool::new(true));
+        let (done, total) = router.route_all(&mut board, &mut grid, None, stop);
+        assert_eq!(done, 0, "Pre-set stop_flag must halt routing before completing routes");
+        assert!(total > 0);
     }
 }

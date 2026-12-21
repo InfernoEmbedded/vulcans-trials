@@ -2749,8 +2749,29 @@ pub(crate) fn widen_tracks_and_arcs_to_netclass(board: &mut Board) {
         }
     }
 
-    // 4a. Widen wide power nets (nc_w > 0.25) per-segment up to netclass target width where clearance permits
-    for i in 0..board.arcs.len() {
+    // 4a. Widen unlocked tracks and arcs per-segment up to their netclass target width where clearance permits
+    let candidate_widths_for = |nc_w: f64| -> Vec<f64> {
+        let mut ws = vec![nc_w];
+        for &frac in &[0.90, 0.80, 0.70, 0.60] {
+            let w = (nc_w * frac * 100.0).round() / 100.0;
+            if w > 0.20 && w < nc_w - 1e-3 {
+                ws.push(w);
+            }
+        }
+        ws.extend_from_slice(&[0.50, 0.45, 0.40, 0.35, 0.30, 0.25, 0.20]);
+        ws.sort_by(|a, b| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal));
+        ws.dedup_by(|a, b| (*a - *b).abs() < 1e-3);
+        ws
+    };
+
+    // Widen wider/higher-current netclasses first so narrow signal traces never steal clearance
+    // needed by power rails or thick custom netclasses.
+    let mut arc_order: Vec<usize> = (0..board.arcs.len()).collect();
+    arc_order.sort_by(|&a, &b| {
+        net_target_width(board, board.arcs[b].net_id)
+            .total_cmp(&net_target_width(board, board.arcs[a].net_id))
+    });
+    for i in arc_order {
         if board.arcs[i].is_locked {
             continue;
         }
@@ -2760,7 +2781,7 @@ pub(crate) fn widen_tracks_and_arcs_to_netclass(board: &mut Board) {
         if nc_w <= 0.25 + 1e-3 || nc_w <= cur_w + 1e-3 {
             continue;
         }
-        for &cand_w in &[nc_w, 0.50, 0.45, 0.40, 0.35, 0.30, 0.25, 0.20] {
+        for cand_w in candidate_widths_for(nc_w) {
             if cand_w <= cur_w + 1e-3 || cand_w > nc_w + 1e-3 {
                 continue;
             }
@@ -2778,7 +2799,12 @@ pub(crate) fn widen_tracks_and_arcs_to_netclass(board: &mut Board) {
         .values()
         .map(|c| c.clearance)
         .fold(0.25, f64::max);
-    for i in 0..board.tracks.len() {
+    let mut track_order: Vec<usize> = (0..board.tracks.len()).collect();
+    track_order.sort_by(|&a, &b| {
+        net_target_width(board, board.tracks[b].net_id)
+            .total_cmp(&net_target_width(board, board.tracks[a].net_id))
+    });
+    for i in track_order {
         if board.tracks[i].is_locked {
             continue;
         }
@@ -2792,7 +2818,7 @@ pub(crate) fn widen_tracks_and_arcs_to_netclass(board: &mut Board) {
         let t_max_x = trk.start.0.max(trk.end.0);
         let t_min_y = trk.start.1.min(trk.end.1);
         let t_max_y = trk.start.1.max(trk.end.1);
-        for &cand_w in &[nc_w, 0.50, 0.45, 0.40, 0.35, 0.30, 0.25, 0.20] {
+        for cand_w in candidate_widths_for(nc_w) {
             if cand_w <= trk.width + 1e-3 || cand_w > nc_w + 1e-3 {
                 continue;
             }

@@ -1529,8 +1529,11 @@ pub fn build_gpu_sa_descriptors(
                     courtyard_polys.push([v_start, 4, i as u32, 1]);
                 } else {
                     all_polys_rect = false;
-                    let v_count = (poly.vertices.len() as u32).min(16);
-                    for v in &poly.vertices[..v_count as usize] {
+                    let n = poly.vertices.len();
+                    let v_count = (n as u32).min(16);
+                    for k in 0..v_count as usize {
+                        let idx = if n <= 16 { k } else { (k * n) / 16 };
+                        let v = &poly.vertices[idx];
                         courtyard_vertices.push([v.x as f32, v.y as f32]);
                     }
                     courtyard_polys.push([v_start, v_count, i as u32, 0]);
@@ -7509,6 +7512,58 @@ mod tests {
             d1_pos,
             d2_pos
         );
+    }
+
+    #[test]
+    fn test_legalize_placement_separates_circular_courtyard_capacitor_from_adjacent_parts() {
+        let pcb = r#"(kicad_pcb (version 20240108) (generator "pcbnew")
+  (layers (0 "F.Cu" signal) (31 "B.Cu" signal) (44 "Edge.Cuts" user))
+  (net 0 "")
+  (net 1 "VOUT")
+  (gr_rect (start 0 0) (end 50 50) (layer "Edge.Cuts"))
+  (footprint "Capacitor_THT:CP_Radial_D10.0mm_P5.00mm"
+    (layer "F.Cu")
+    (at 20 25)
+    (property "Reference" "C1" (at 0 -6 0) (layer "F.SilkS"))
+    (property "Value" "2200uF/63V" (at 0 6 0) (layer "F.Fab"))
+    (fp_circle (center 2.5 0) (end 7.75 0) (layer "F.CrtYd"))
+    (pad "1" thru_hole rect (at 0 0) (size 1.6 1.6) (drill 0.8) (layers "*.Cu") (net 1 "VOUT"))
+    (pad "2" thru_hole circle (at 5 0) (size 1.6 1.6) (drill 0.8) (layers "*.Cu"))
+  )
+  (footprint "Package_TO_SOT_THT:TO-126-3_Vertical"
+    (layer "F.Cu")
+    (at 24 25)
+    (property "Reference" "Q2" (at 0 -3 0) (layer "F.SilkS"))
+    (fp_rect (start -4.0 -2.0) (end 4.0 2.0) (layer "F.CrtYd"))
+    (pad "1" thru_hole circle (at -2.28 0) (size 1.5 1.5) (drill 0.8) (layers "*.Cu") (net 1 "VOUT"))
+    (pad "2" thru_hole circle (at 0 0) (size 1.5 1.5) (drill 0.8) (layers "*.Cu"))
+    (pad "3" thru_hole circle (at 2.28 0) (size 1.5 1.5) (drill 0.8) (layers "*.Cu"))
+  )
+  (footprint "Resistor_THT:R_Axial"
+    (layer "F.Cu")
+    (at 22 27)
+    (property "Reference" "R2" (at 0 -2 0) (layer "F.SilkS"))
+    (fp_rect (start -3.0 -1.2) (end 3.0 1.2) (layer "F.CrtYd"))
+    (pad "1" thru_hole circle (at -2 0) (size 1.4 1.4) (drill 0.7) (layers "*.Cu") (net 1 "VOUT"))
+    (pad "2" thru_hole circle (at 2 0) (size 1.4 1.4) (drill 0.7) (layers "*.Cu"))
+  )
+)"#;
+        let board = Board::from_content_with_path(pcb, "", &HashSet::new()).unwrap();
+        let cfg = PlacementConfig {
+            duration_secs: 2,
+            min_spacing_mm: 0.25,
+            allow_layer_flip: false,
+            vulkan: None,
+            ..PlacementConfig::default()
+        };
+        let initial = PlacementState::from_board(&board, &cfg);
+        assert!(
+            initial.overlaps > 0,
+            "Q2 and R2 placed inside C1's circular courtyard must initially count as overlaps"
+        );
+        let legalized = legalize_placement(&board, &cfg, initial, None);
+        assert_eq!(legalized.overlaps, 0, "legalize_placement must eliminate all circular courtyard overlaps");
+        assert_eq!(legalized.boundary_violations, 0, "legalize_placement must keep all parts inside Edge.Cuts");
     }
 }
 

@@ -4783,44 +4783,74 @@ impl Board {
             }
         }
 
-        // Strip out existing (segment ...), (via ...), and (arc ...) so we don't duplicate or retain old tracks.
-        // Zone (filled_polygon ...) blocks are stripped too: they were computed against the old copper, so a
-        // stale fill can leave holes under new vias (KiCad ratsnest airwires) or flood over other-net vias.
+        // Strip out top-level (segment ...), (via ...), (arc ...), and zone (filled_polygon ...)
+        // while tracking quoted strings and S-expression depth so strings or footprint children
+        // can never be matched or produce overlapping replacement spans.
         let bytes = self.raw_content.as_bytes();
         let mut i = 0;
+        let mut depth = 0usize;
+        let mut in_quotes = false;
         while i < bytes.len() {
-            if bytes[i] == b'(' {
-                let mut j = i + 1;
-                while j < bytes.len() && !bytes[j].is_ascii_whitespace() && bytes[j] != b')' {
-                    j += 1;
-                }
-                let word = &self.raw_content[i + 1..j];
-                if word == "segment" || word == "via" || word == "arc" || word == "filled_polygon" {
-                    if let Some(end) = find_closing_paren(bytes, i) {
-                        let mut start = i;
-                        while start > 0 && (bytes[start - 1] == b' ' || bytes[start - 1] == b'\t') {
-                            start -= 1;
-                        }
-                        if start > 0 && bytes[start - 1] == b'\n' {
-                            start -= 1;
-                            if start > 0 && bytes[start - 1] == b'\r' {
+            let b = bytes[i];
+            if b == b'"' && (i == 0 || bytes[i - 1] != b'\\') {
+                in_quotes = !in_quotes;
+                i += 1;
+                continue;
+            }
+            if !in_quotes {
+                if b == b'(' {
+                    depth += 1;
+                    let mut j = i + 1;
+                    while j < bytes.len() && !bytes[j].is_ascii_whitespace() && bytes[j] != b')' {
+                        j += 1;
+                    }
+                    let word = &self.raw_content[i + 1..j];
+                    let should_strip = (depth == 2 && (word == "segment" || word == "via" || word == "arc"))
+                        || word == "filled_polygon";
+                    if should_strip {
+                        if let Some(end) = find_closing_paren(bytes, i) {
+                            let mut start = i;
+                            while start > 0 && (bytes[start - 1] == b' ' || bytes[start - 1] == b'\t') {
                                 start -= 1;
                             }
+                            if start > 0 && bytes[start - 1] == b'\n' {
+                                start -= 1;
+                                if start > 0 && bytes[start - 1] == b'\r' {
+                                    start -= 1;
+                                }
+                            }
+                            replacements.push((start, end, String::new()));
+                            depth = depth.saturating_sub(1);
+                            i = end;
+                            continue;
                         }
-                        replacements.push((start, end, String::new()));
-                        i = end;
-                        continue;
                     }
+                } else if b == b')' {
+                    depth = depth.saturating_sub(1);
                 }
             }
             i += 1;
         }
 
-        replacements.sort_by(|a, b| b.0.cmp(&a.0));
+        // Resolve any overlapping spans (keeping the outer/earlier span) so reverse-order
+        // replace_range never shifts offsets inside another span or splits a UTF-8 codepoint.
+        replacements.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
+        let mut non_overlapping: Vec<(usize, usize, String)> = Vec::with_capacity(replacements.len());
+        let mut last_end = 0usize;
+        for (start, end, rep) in replacements {
+            if start < end && end <= self.raw_content.len() && start >= last_end {
+                last_end = end;
+                non_overlapping.push((start, end, rep));
+            }
+        }
 
         let mut content = self.raw_content.clone();
-        for (start, end, rep) in replacements {
-            if start < end && end <= content.len() {
+        for (start, end, rep) in non_overlapping.into_iter().rev() {
+            if start < end
+                && end <= content.len()
+                && content.is_char_boundary(start)
+                && content.is_char_boundary(end)
+            {
                 content.replace_range(start..end, &rep);
             }
         }
@@ -5326,7 +5356,17 @@ impl Board {
     /// # Errors
     /// Returns an `Err(String)` if [`Board::to_kicad_pcb`] fails or `std::fs::write` cannot write `out_path`.
     pub fn save_pcb(&mut self, out_path: &Path) -> Result<(), String> {
-        self.nudge_silkscreen_texts();
+        self.save_pcb_with_gpu(out_path, None)
+    }
+
+    /// Saves the board to `out_path`, reusing an optional already-initialized [`crate::vulkan::VulkanEngine`]
+    /// for silkscreen text nudging rather than creating a transient GPU device during save.
+    pub fn save_pcb_with_gpu(
+        &mut self,
+        out_path: &Path,
+        vulkan: Option<&std::sync::Arc<crate::vulkan::VulkanEngine>>,
+    ) -> Result<(), String> {
+        self.nudge_silkscreen_texts_with_gpu(vulkan);
         let content = self.to_kicad_pcb()?;
 
         // If overwriting an existing PCB file, save a timestamped backup first
@@ -5655,18 +5695,8 @@ impl Board {
         let Ok(root) = serde_json::from_str::<serde_json::Value>(&content) else { return };
         let Some(net_settings) = root.get("net_settings") else { return };
 
-        if let Some(assignments) = net_settings.get("netclass_assignments").and_then(|v| v.as_object()) {
-            for (net_name, val) in assignments {
-                let cls_opt = val.as_str().or_else(|| val.as_array()?.first()?.as_str());
-                if let Some(cls_name) = cls_opt {
-                    if self.netclasses.contains_key(cls_name) {
-                        self.net_to_class.insert(net_name.clone(), cls_name.to_string());
-                    }
-                }
-            }
-        }
-
         if let Some(patterns) = net_settings.get("netclass_patterns").and_then(|v| v.as_array()) {
+            let mut matched_by_pattern: HashSet<String> = HashSet::new();
             for entry in patterns {
                 let Some(pat) = entry.get("pattern").and_then(|v| v.as_str()) else { continue };
                 let Some(cls_name) = entry.get("netclass").and_then(|v| v.as_str()) else { continue };
@@ -5674,25 +5704,49 @@ impl Board {
                     continue;
                 }
                 for net in &self.nets {
-                    if net.is_empty() {
+                    if net.is_empty() || matched_by_pattern.contains(net) {
                         continue;
                     }
+                    let stripped_net = net.strip_prefix('/').unwrap_or(net.as_str());
+                    let stripped_pat = pat.strip_prefix('/').unwrap_or(pat);
                     let matched = if pat == "*" {
                         true
-                    } else if let Some(prefix) = pat.strip_suffix('*') {
-                        net.starts_with(prefix) || net.strip_prefix('/').map_or(false, |n| n.starts_with(prefix))
-                    } else if let Some(suffix) = pat.strip_prefix('*') {
-                        net.ends_with(suffix)
+                    } else if pat.contains('*') || pat.contains('?') {
+                        kicad_glob_matches(pat, net)
+                            || kicad_glob_matches(pat, stripped_net)
+                            || kicad_glob_matches(stripped_pat, stripped_net)
                     } else {
                         net == pat
-                            || net.strip_prefix('/') == Some(pat)
-                            || pat.strip_prefix('/') == Some(net.as_str())
+                            || stripped_net == pat
+                            || stripped_pat == net.as_str()
                             || net.eq_ignore_ascii_case(pat)
+                            || stripped_net.eq_ignore_ascii_case(stripped_pat)
                             || (pat.eq_ignore_ascii_case("Buck_in") && (net.contains("BUCK") || net.contains("buck") || net.contains("Buck")))
                             || (pat.eq_ignore_ascii_case("VBus") && (net.eq_ignore_ascii_case("VBUS") || net.eq_ignore_ascii_case("/VBUS")))
                     };
                     if matched {
                         self.net_to_class.insert(net.clone(), cls_name.to_string());
+                        matched_by_pattern.insert(net.clone());
+                    }
+                }
+            }
+        }
+
+        // Explicit netclass_assignments take highest precedence over wildcard patterns.
+        if let Some(assignments) = net_settings.get("netclass_assignments").and_then(|v| v.as_object()) {
+            for (net_name, val) in assignments {
+                let cls_opt = val.as_str().or_else(|| val.as_array()?.first()?.as_str());
+                if let Some(cls_name) = cls_opt {
+                    if self.netclasses.contains_key(cls_name) {
+                        self.net_to_class.insert(net_name.clone(), cls_name.to_string());
+                        let stripped = net_name.strip_prefix('/').unwrap_or(net_name.as_str());
+                        for net in &self.nets {
+                            if !net.is_empty()
+                                && (net == net_name || net.strip_prefix('/').unwrap_or(net.as_str()) == stripped)
+                            {
+                                self.net_to_class.insert(net.clone(), cls_name.to_string());
+                            }
+                        }
                     }
                 }
             }
@@ -7031,6 +7085,35 @@ pub fn parse_design_rules_from_pro_or_dru(content: &str) -> Option<DesignRules> 
     }
 }
 
+/// Matches a KiCad netclass glob pattern (supporting `*` for any sequence and `?` for any single character)
+/// against `text`.
+fn kicad_glob_matches(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star_p, mut star_t) = (None, 0usize);
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_p = Some(pi);
+            pi += 1;
+            star_t = ti;
+        } else if let Some(sp) = star_p {
+            pi = sp + 1;
+            star_t += 1;
+            ti = star_t;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
 /// Parses a map of named [`NetClass`] definitions from either a KiCad `.kicad_pro` JSON file or
 /// `(net_class ...)` S-expression blocks in a `.kicad_pcb` file.
 ///
@@ -7058,24 +7141,28 @@ pub fn parse_netclasses_from_pro_or_pcb(content: &str) -> HashMap<String, NetCla
                 .or_else(|| root.get("classes"))
                 .and_then(|v| v.as_array());
             if let Some(classes) = classes_opt {
-                // KiCad netclasses inherit unset diff-pair dimensions from the Default class.
+                // KiCad netclasses inherit unset/null dimensions from the Default class.
                 let default_cls = classes.iter().find(|c| c.get("name").and_then(|v| v.as_str()) == Some("Default"));
-                let default_dp = |key: &str| default_cls.and_then(|c| c.get(key)).and_then(|v| v.as_f64());
+                let default_f64 = |key: &str| default_cls.and_then(|c| c.get(key)).and_then(|v| v.as_f64());
+                let def_tw = default_f64("track_width").unwrap_or(0.20);
+                let def_clr = default_f64("clearance").unwrap_or(0.20);
+                let def_vd = default_f64("via_diameter").or_else(|| default_f64("via_dia")).unwrap_or(0.60);
+                let def_vdr = default_f64("via_drill").unwrap_or(0.30);
                 for cls in classes {
                     let Some(name) = cls.get("name").and_then(|v| v.as_str()) else { continue };
-                    let track_width = cls.get("track_width").and_then(|v| v.as_f64()).unwrap_or(0.20);
-                    let clearance = cls.get("clearance").and_then(|v| v.as_f64()).unwrap_or(0.20);
-                    let via_dia = cls.get("via_diameter").or_else(|| cls.get("via_dia")).and_then(|v| v.as_f64()).unwrap_or(0.60);
-                    let via_drill = cls.get("via_drill").and_then(|v| v.as_f64()).unwrap_or(0.30);
+                    let track_width = cls.get("track_width").and_then(|v| v.as_f64()).unwrap_or(def_tw);
+                    let clearance = cls.get("clearance").and_then(|v| v.as_f64()).unwrap_or(def_clr);
+                    let via_dia = cls.get("via_diameter").or_else(|| cls.get("via_dia")).and_then(|v| v.as_f64()).unwrap_or(def_vd);
+                    let via_drill = cls.get("via_drill").and_then(|v| v.as_f64()).unwrap_or(def_vdr);
                     let diff_pair_gap = cls
                         .get("diff_pair_gap")
                         .and_then(|v| v.as_f64())
-                        .or_else(|| default_dp("diff_pair_gap"))
+                        .or_else(|| default_f64("diff_pair_gap"))
                         .unwrap_or(0.20);
                     let diff_pair_width = cls
                         .get("diff_pair_width")
                         .and_then(|v| v.as_f64())
-                        .or_else(|| default_dp("diff_pair_width"))
+                        .or_else(|| default_f64("diff_pair_width"))
                         .unwrap_or(track_width);
                     let topology = cls
                         .get("topology")
@@ -7488,7 +7575,7 @@ fn parse_footprint(
         p_idx += 1;
     }
 
-    // Parse courtyard geometry from KiCad (fp_poly, fp_rect, fp_line on CrtYd)
+    // Parse courtyard geometry from KiCad (fp_poly, fp_rect, fp_line, fp_circle, fp_arc on CrtYd)
     let mut courtyards = Vec::new();
     let mut crtyd_lines: Vec<(Point, Point)> = Vec::new();
 
@@ -7496,7 +7583,12 @@ fn parse_footprint(
     while c_idx < bytes.len() {
         if bytes[c_idx] == b'(' {
             let tag = next_token(fp_str, c_idx + 1);
-            if tag == "fp_poly" || tag == "fp_rect" || tag == "fp_line" {
+            if tag == "fp_poly"
+                || tag == "fp_rect"
+                || tag == "fp_line"
+                || tag == "fp_circle"
+                || tag == "fp_arc"
+            {
                 if let Some(c_end) = find_closing_paren(bytes, c_idx) {
                     let c_str = &fp_str[c_idx..c_end];
                     if c_str.contains("CrtYd") {
@@ -7535,17 +7627,44 @@ fn parse_footprint(
                                     Point::new(rx0, ry1),
                                 ]));
                             }
+                        } else if tag == "fp_circle" {
+                            if let (Some(center), Some(end)) = (
+                                parse_point_tag(c_str, "(center "),
+                                parse_point_tag(c_str, "(end "),
+                            ) {
+                                let radius = (end.x - center.x).hypot(end.y - center.y);
+                                if radius > 1e-4 {
+                                    const CIRCLE_COURTYARD_SIDES: usize = 16;
+                                    let r_circ =
+                                        radius / (std::f64::consts::PI / CIRCLE_COURTYARD_SIDES as f64).cos();
+                                    let mut pts = Vec::with_capacity(CIRCLE_COURTYARD_SIDES);
+                                    for k in 0..CIRCLE_COURTYARD_SIDES {
+                                        let theta =
+                                            (k as f64) * std::f64::consts::TAU / (CIRCLE_COURTYARD_SIDES as f64);
+                                        pts.push(Point::new(
+                                            center.x + r_circ * theta.cos(),
+                                            center.y + r_circ * theta.sin(),
+                                        ));
+                                    }
+                                    courtyards.push(Polygon::new(pts));
+                                }
+                            }
+                        } else if tag == "fp_arc" {
+                            if let (Some(p1), Some(pm), Some(p2)) = (
+                                parse_point_tag(c_str, "(start "),
+                                parse_point_tag(c_str, "(mid "),
+                                parse_point_tag(c_str, "(end "),
+                            ) {
+                                let arc_pts = discretize_arc(p1, pm, p2, 4);
+                                for w in arc_pts.windows(2) {
+                                    crtyd_lines.push((w[0], w[1]));
+                                }
+                            }
                         } else if tag == "fp_line" {
-                            let parse_pt = |marker: &str| -> Option<Point> {
-                                let p = c_str.find(marker)?;
-                                let rest = &c_str[p + marker.len()..];
-                                let e = rest.find(')')?;
-                                let mut parts = rest[..e].split_whitespace();
-                                let x = parts.next()?.parse::<f64>().ok()?;
-                                let y = parts.next()?.parse::<f64>().ok()?;
-                                Some(Point::new(x, y))
-                            };
-                            if let (Some(p1), Some(p2)) = (parse_pt("(start "), parse_pt("(end ")) {
+                            if let (Some(p1), Some(p2)) = (
+                                parse_point_tag(c_str, "(start "),
+                                parse_point_tag(c_str, "(end "),
+                            ) {
                                 crtyd_lines.push((p1, p2));
                             }
                         }
@@ -10330,5 +10449,133 @@ mod tests {
             (exp_trap.vertices[1].x - exp_trap.vertices[2].x).abs() > 1.5,
             "Trapezoid slanted side must remain slanted after expansion"
         );
+    }
+
+    #[test]
+    fn test_fp_circle_and_fp_arc_courtyards_parsed() {
+        let pcb = r#"(kicad_pcb (version 20240108) (generator "pcbnew")
+  (layers (0 "F.Cu" signal) (31 "B.Cu" signal) (44 "Edge.Cuts" user))
+  (net 0 "")
+  (gr_rect (start 0 0) (end 60 60) (layer "Edge.Cuts"))
+  (footprint "Capacitor_THT:CP_Radial_D10.0mm_P5.00mm"
+    (layer "F.Cu")
+    (at 20 20)
+    (property "Reference" "C1" (at 0 -6 0) (layer "F.SilkS"))
+    (property "Value" "2200µF/63V" (at 0 6 0) (layer "F.Fab"))
+    (fp_circle (center 2.5 0) (end 7.75 0) (stroke (width 0.05) (type solid)) (fill none) (layer "F.CrtYd"))
+    (pad "1" thru_hole rect (at 0 0) (size 1.6 1.6) (drill 0.8) (layers "*.Cu"))
+    (pad "2" thru_hole circle (at 5 0) (size 1.6 1.6) (drill 0.8) (layers "*.Cu"))
+  )
+  (footprint "Resistor_THT:R_Axial"
+    (layer "F.Cu")
+    (at 25 23)
+    (property "Reference" "R1" (at 0 -2 0) (layer "F.SilkS"))
+    (fp_rect (start -1.5 -1.0) (end 1.5 1.0) (layer "F.CrtYd"))
+    (pad "1" thru_hole circle (at -1 0) (size 1.0 1.0) (drill 0.5) (layers "*.Cu"))
+    (pad "2" thru_hole circle (at 1 0) (size 1.0 1.0) (drill 0.5) (layers "*.Cu"))
+  )
+)"#;
+        let board = Board::from_content_with_path(pcb, "circle_crtyd.kicad_pcb", &HashSet::new())
+            .expect("Failed to load board with circular courtyard");
+        let c1 = &board.footprints[0];
+        let r1 = &board.footprints[1];
+        assert_eq!(c1.courtyards.len(), 1);
+        assert_eq!(c1.courtyards[0].vertices.len(), 16, "Circular courtyard must be approximated as 16-gon");
+        let aabb = c1.courtyards[0].aabb();
+        // Center at (2.5, 0), radius 5.25 -> circumscribed X spans at least [-2.75, 7.75], Y [-5.25, 5.25]
+        assert!(aabb.min_x <= -2.75 + 1e-4 && aabb.max_x >= 7.75 - 1e-4, "Unexpected circle X bounds {:?}", aabb);
+        assert!(aabb.min_y <= -5.25 + 1e-4 && aabb.max_y >= 5.25 - 1e-4, "Unexpected circle Y bounds {:?}", aabb);
+
+        // R1 at (25, 23) sits inside C1's circular courtyard (center 22.5, 20; radius 5.25) -> MUST overlap
+        let c1_world = c1.courtyards[0].transform(Point::new(c1.x, c1.y), c1.rotation);
+        let r1_world = r1.courtyards[0].transform(Point::new(r1.x, r1.y), r1.rotation);
+        assert!(c1_world.intersects_convex(&r1_world), "SAT must detect overlap with circular courtyard");
+
+        // Moving R1 far away at (40, 20) -> MUST NOT overlap
+        let r1_far = r1.courtyards[0].transform(Point::new(40.0, 20.0), r1.rotation);
+        assert!(!c1_world.intersects_convex(&r1_far), "Separated footprints must not overlap");
+    }
+
+    #[test]
+    fn test_kicad_pro_netclass_default_inheritance_and_glob_patterns() {
+        let pcb = r#"(kicad_pcb (version 20240108) (generator "pcbnew")
+  (layers (0 "F.Cu" signal) (31 "B.Cu" signal))
+  (net 0 "")
+  (net 1 "/VIN_PWR_RAIL")
+  (net 2 "PWR_OUT_A")
+  (net 3 "SIG_INHERIT")
+  (net 4 "/EXPLICIT_NET")
+)"#;
+        let mut board = Board::from_content_with_path(pcb, "", &HashSet::new()).unwrap();
+        let pro = r#"{
+          "net_settings": {
+            "classes": [
+              { "name": "Default", "track_width": 0.40, "clearance": 0.25, "via_diameter": 0.70, "via_drill": 0.35 },
+              { "name": "HighCurrent", "track_width": 0.80, "clearance": 0.30 },
+              { "name": "InheritClass", "track_width": null }
+            ],
+            "netclass_assignments": {
+              "EXPLICIT_NET": ["HighCurrent"]
+            },
+            "netclass_patterns": [
+              { "pattern": "*PWR*", "netclass": "HighCurrent" },
+              { "pattern": "SIG_*", "netclass": "InheritClass" },
+              { "pattern": "*", "netclass": "Default" }
+            ]
+          }
+        }"#;
+        board.apply_project_netclasses_str(pro);
+
+        // *PWR* glob pattern must match both /VIN_PWR_RAIL and PWR_OUT_A without being overwritten by trailing *
+        assert_eq!(board.get_netclass_for_net(1).name, "HighCurrent");
+        assert!((board.get_netclass_for_net(1).track_width - 0.80).abs() < 1e-6);
+        assert_eq!(board.get_netclass_for_net(2).name, "HighCurrent");
+
+        // InheritClass with null track_width must inherit 0.40 mm from Default, not 0.20 mm
+        assert_eq!(board.get_netclass_for_net(3).name, "InheritClass");
+        assert!((board.get_netclass_for_net(3).track_width - 0.40).abs() < 1e-6);
+        assert!((board.get_netclass_for_net(3).clearance - 0.25).abs() < 1e-6);
+
+        // Explicit assignment "EXPLICIT_NET" must match "/EXPLICIT_NET" and take precedence over "*"
+        assert_eq!(board.get_netclass_for_net(4).name, "HighCurrent");
+    }
+
+    #[test]
+    fn test_to_kicad_pcb_handles_utf8_quoted_segment_and_flipped_footprint_without_panic() {
+        let pcb = r#"(kicad_pcb (version 20240108) (generator "pcbnew")
+  (layers (0 "F.Cu" signal) (31 "B.Cu" signal) (44 "Edge.Cuts" user))
+  (net 0 "")
+  (net 1 "VBUS")
+  (gr_rect (start 0 0) (end 50 50) (layer "Edge.Cuts"))
+  (gr_text "2200µF 63V (segment test)" (at 10 10 0) (layer "F.SilkS") (effects (font (size 1 1) (thickness 0.15))))
+  (footprint "Capacitor_THT:CP_Radial"
+    (layer "F.Cu")
+    (at 20 20)
+    (property "Reference" "C1" (at 0 -3 0) (layer "F.SilkS"))
+    (property "Value" "2200µF/63V (segment)" (at 0 3 0) (layer "F.Fab"))
+    (fp_rect (start -2 -2) (end 2 2) (layer "F.CrtYd"))
+    (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu") (net 1 "VBUS"))
+  )
+  (segment (start 10 10) (end 20 20) (width 0.5) (layer "F.Cu") (net 1))
+)"#;
+        let mut board = Board::from_content_with_path(pcb, "", &HashSet::new()).unwrap();
+        // Flip C1 to back side and move it, simulating auto-placement layer flip before Save PCB
+        board.footprints[0].layer = 1;
+        board.footprints[0].x = 25.0;
+        board.footprints[0].y = 25.0;
+        board.footprints[0].rotation = 90.0;
+        board.tracks.push(TrackSegment {
+            start: (12.0, 12.0),
+            end: (25.0, 25.0),
+            width: 0.6,
+            layer: 1,
+            net_id: 1,
+            is_locked: false,
+        });
+
+        let saved = board.to_kicad_pcb().expect("to_kicad_pcb must not panic on UTF-8 / quoted (segment) / flipped footprint");
+        assert!(saved.contains("2200µF/63V (segment)"), "Quoted footprint value must remain intact");
+        assert!(saved.contains("2200µF 63V (segment test)"), "Quoted gr_text must remain intact");
+        assert!(saved.contains("(width 0.6000)"), "New routed track must be serialized");
     }
 }
