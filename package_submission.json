@@ -29,7 +29,7 @@
     ],
     "versions": [
         {
-            "version": "1.0.0",
+            "version": "1.0.1",
             "status": "stable",
             "kicad_version": "8.0",
             "kicad_version_max": "10.0",
@@ -38,49 +38,49 @@
                 "macos",
                 "windows"
             ],
-            "download_sha256": "9bc666920eebdd26fd1dd61b92dc33c15308d6f364c179893c89b215e7a9bcee",
-            "download_size": 10758,
-            "download_url": "https://github.com/InfernoEmbedded/vulcans-trials/releases/download/v1.0.0/com.infernoembedded.vulcans-trials_v1.0.0_pcm.zip",
-            "install_size": 22719
+            "download_sha256": "1132115d159d188a967afbb86070de19a8e656c5551cfb2d3947fc6f3ac72c70",
+            "download_size": 11303,
+            "download_url": "https://github.com/InfernoEmbedded/vulcans-trials/releases/download/v1.0.1/com.infernoembedded.vulcans-trials_v1.0.1_pcm.zip",
+            "install_size": 24423
         },
         {
-            "version": "1.0.0",
+            "version": "1.0.1",
             "status": "stable",
             "kicad_version": "8.0",
             "kicad_version_max": "10.0",
             "platforms": [
                 "linux"
             ],
-            "download_sha256": "6d08e74a302d41c673cae7a8808547fbd5aff80372b60e102810452ffc823731",
-            "download_size": 18823110,
-            "download_url": "https://github.com/InfernoEmbedded/vulcans-trials/releases/download/v1.0.0/com.infernoembedded.vulcans-trials_v1.0.0_linux_aarch64_pcm.zip",
-            "install_size": 54223163
+            "download_sha256": "af3eb51a1cf7f05a78826c8f52fc70ea4ab4b2eec2fcfbb9b30496961fdbf91d",
+            "download_size": 18827452,
+            "download_url": "https://github.com/InfernoEmbedded/vulcans-trials/releases/download/v1.0.1/com.infernoembedded.vulcans-trials_v1.0.1_linux_aarch64_pcm.zip",
+            "install_size": 54367075
         },
         {
-            "version": "1.0.0",
+            "version": "1.0.1",
             "status": "stable",
             "kicad_version": "8.0",
             "kicad_version_max": "10.0",
             "platforms": [
                 "windows"
             ],
-            "download_sha256": "5d5d2bf8a7c63d2338454fe8f1beb0bad99bca0f8ff805253c726c8cafb9d211",
-            "download_size": 12442368,
-            "download_url": "https://github.com/InfernoEmbedded/vulcans-trials/releases/download/v1.0.0/com.infernoembedded.vulcans-trials_v1.0.0_windows_x86_64_pcm.zip",
-            "install_size": 32955533
+            "download_sha256": "d4b07a7653ff8f554202b14f947f93cd4bd3e043403abf0023966557d9c0ddb6",
+            "download_size": 12453818,
+            "download_url": "https://github.com/InfernoEmbedded/vulcans-trials/releases/download/v1.0.1/com.infernoembedded.vulcans-trials_v1.0.1_windows_x86_64_pcm.zip",
+            "install_size": 32917301
         },
         {
-            "version": "1.0.0",
+            "version": "1.0.1",
             "status": "stable",
             "kicad_version": "8.0",
             "kicad_version_max": "10.0",
             "platforms": [
                 "macos"
             ],
-            "download_sha256": "485063cc31a3129da624ad2380b116503a634b3dd76c212c85406f238c862538",
-            "download_size": 11799593,
-            "download_url": "https://github.com/InfernoEmbedded/vulcans-trials/releases/download/v1.0.0/com.infernoembedded.vulcans-trials_v1.0.0_macos_aarch64_pcm.zip",
-            "install_size": 31789515
+            "download_sha256": "3f7a9ba4160176bf3faac7e442ae84204e4b39a58aea98ecc8be442ff215e227",
+            "download_size": 11818409,
+            "download_url": "https://github.com/InfernoEmbedded/vulcans-trials/releases/download/v1.0.1/com.infernoembedded.vulcans-trials_v1.0.1_macos_aarch64_pcm.zip",
+            "install_size": 31901683
         }
     ]
 }

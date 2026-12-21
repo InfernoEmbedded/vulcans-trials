@@ -9,14 +9,14 @@
     },
     "packages": {
         "url": "https://raw.githubusercontent.com/InfernoEmbedded/vulcans-trials/gh-pages/packages.json",
-        "sha256": "41f427743290cc0736cf3c24aaa3333b59bb4cdbafe4a4b2d927a28dd6a889d9",
-        "update_timestamp": 1794306863,
-        "update_time_utc": "2026-11-10 10:34:23"
+        "sha256": "f2c0cea0b1c2976c8d0e3e30815d46bef7330af327cb34a44aa45a227125a1fe",
+        "update_timestamp": 1797843174,
+        "update_time_utc": "2026-12-21 08:52:54"
     },
     "resources": {
         "url": "https://raw.githubusercontent.com/InfernoEmbedded/vulcans-trials/gh-pages/resources.zip",
-        "sha256": "4ca8be838eac8e44ea95ce0e2feec625bed41c46304e8ff5db9db7ceb9c8f95f",
-        "update_timestamp": 1794306863,
-        "update_time_utc": "2026-11-10 10:34:23"
+        "sha256": "001dd4b459e0fab0b15e4bf2bf28a9dcf2081ba1abccb77711bcb15f4defb3f7",
+        "update_timestamp": 1797843174,
+        "update_time_utc": "2026-12-21 08:52:54"
     }
 }
