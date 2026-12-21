@@ -99,7 +99,7 @@ def resolve_version(version_override: str | None) -> str:
             for line in f:
                 if line.startswith("version ="):
                     return line.split("=")[1].strip().strip('"\'')
-    return "1.0.0"
+    return "1.0.1"
 
 
 def find_binary_for_spec(

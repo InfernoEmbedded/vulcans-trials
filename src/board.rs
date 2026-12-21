@@ -5538,7 +5538,7 @@ impl Board {
                 rot
             ));
         }
-        s.push_str("  )\n  (was_is\n  )\n  (routes\n    (resolution um 10)\n    (parser\n      (string_quote \")\n      (space_in_quoted_tokens on)\n      (host_cad \"Vulcans_Trials\")\n      (host_version \"1.0.0\")\n    )\n    (library_out\n");
+        s.push_str("  )\n  (was_is\n  )\n  (routes\n    (resolution um 10)\n    (parser\n      (string_quote \")\n      (space_in_quoted_tokens on)\n      (host_cad \"Vulcans_Trials\")\n      (host_version \"1.0.1\")\n    )\n    (library_out\n");
 
         let copper_layers = self.copper_layers();
         let max_layer_idx = copper_layers.len().saturating_sub(1);
